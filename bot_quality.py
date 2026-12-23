@@ -191,7 +191,7 @@ def setup(app):
         embed.add_field(
             name="Server Operations",
             value=(
-                "`/setupserver` • `/forceranklocks` • `/checklocks` • "
+                "`/setup server` • `/setup export` • "
                 "`/channel annoucments` • `/grammer`"
             ),
             inline=False,
@@ -326,7 +326,7 @@ def setup(app):
             if level >= 5:
                 fields.append((
                     "Owner Server Tools",
-                    "`/setupserver` • `/forceranklocks` • `/checklocks` • `/channel annoucments` • `/grammer`",
+                    "`/setup server` • `/setup export` • `/channel annoucments` • `/grammer`",
                 ))
             add_embed("General & Server Commands", "Information and server management.", fields)
 

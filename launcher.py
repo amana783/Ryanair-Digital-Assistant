@@ -4,7 +4,7 @@ import traceback
 
 import discord
 
-print("JET2 LAUNCHER v8 — command repair + bot quality + Jet2 runtime", flush=True)
+print("RYANAIR LAUNCHER v8 — command repair + bot quality + Ryanair runtime", flush=True)
 
 
 def _normalise_numeric_env(name: str, default: str | None = None) -> None:
@@ -57,12 +57,12 @@ app.tree.remove_command("unconnected")
 
 @app.tree.command(
     name="ping",
-    description="Check that the Jet2 Digital Assistant is responding.",
+    description="Check that the Ryanair Digital Assistant is responding.",
     guild=discord.Object(id=app.GUILD_ID),
 )
 async def ping_command(interaction: discord.Interaction):
     await interaction.response.send_message(
-        f"🏓 Pong! Jet2 Digital Assistant is online. `{round(app.bot.latency * 1000)}ms`",
+        f"🏓 Pong! Ryanair Digital Assistant is online. `{round(app.bot.latency * 1000)}ms`",
         ephemeral=True,
     )
 
@@ -92,16 +92,16 @@ except Exception as exc:
     print(f"EARLY BOT QUALITY ERROR — {type(exc).__name__}: {exc}", flush=True)
     traceback.print_exc()
 
-# Apply the live Jet2-only hierarchy and branding before commands are used.
+# Apply the live Ryanair-only hierarchy and branding before commands are used.
 try:
     import ryanair_runtime
     ryanair_runtime.setup(app)
-    print("Jet2 role hierarchy and branding ready.", flush=True)
+    print("Ryanair role hierarchy and branding ready.", flush=True)
 except Exception as exc:
-    print(f"JET2 RUNTIME ERROR — {type(exc).__name__}: {exc}", flush=True)
+    print(f"RYANAIR RUNTIME ERROR — {type(exc).__name__}: {exc}", flush=True)
     traceback.print_exc()
 
-# Load Jet2 Music, then install the direct message-command bridge. The bridge
+# Load Ryanair Music, then install the direct message-command bridge. The bridge
 # makes !acceptmusicrules / !music / !commands work even with bot.py's custom
 # on_message handler.
 try:
@@ -111,9 +111,9 @@ try:
     import music_prefix_bridge
     music_prefix_bridge.setup(app.bot, music_manager)
 
-    print("Jet2 Music ready.", flush=True)
+    print("Ryanair Music ready.", flush=True)
 except Exception as exc:
-    print(f"JET2 MUSIC ERROR — {type(exc).__name__}: {exc}", flush=True)
+    print(f"RYANAIR MUSIC ERROR — {type(exc).__name__}: {exc}", flush=True)
     traceback.print_exc()
 
 
@@ -134,26 +134,28 @@ async def start_client(label: str, client: discord.Client, token: str) -> None:
 
 
 async def main() -> None:
+    if not app.GUILD_ID:
+        raise RuntimeError("GUILD_ID must be the target Discord server ID.")
     if not app.TOKEN:
         raise RuntimeError("DISCORD_TOKEN is missing from Railway variables.")
 
-    configured_clients = [("Jet2 primary bot", app.bot, app.TOKEN)]
+    configured_clients = [("Ryanair primary bot", app.bot, app.TOKEN)]
 
     if app.AUTOMATION_TOKEN:
         if app.AUTOMATION_TOKEN == app.TOKEN:
             print("AUTOMATION_TOKEN matches DISCORD_TOKEN; duplicate login skipped.", flush=True)
         else:
-            configured_clients.append(("Jet2 automation bot", app.auto_bot, app.AUTOMATION_TOKEN))
+            configured_clients.append(("Ryanair automation bot", app.auto_bot, app.AUTOMATION_TOKEN))
     else:
-        print("AUTOMATION_TOKEN is missing; Jet2 automation bot skipped.", flush=True)
+        print("AUTOMATION_TOKEN is missing; Ryanair automation bot skipped.", flush=True)
 
-    if app.JET2_FLIGHT_TOKEN:
-        if app.JET2_FLIGHT_TOKEN in {app.TOKEN, app.AUTOMATION_TOKEN}:
-            print("JET2_FLIGHT_TOKEN matches another token; duplicate login skipped.", flush=True)
+    if app.RYANAIR_FLIGHT_TOKEN:
+        if app.RYANAIR_FLIGHT_TOKEN in {app.TOKEN, app.AUTOMATION_TOKEN}:
+            print("RYANAIR_FLIGHT_TOKEN matches another token; duplicate login skipped.", flush=True)
         else:
-            configured_clients.append(("Jet2 flight bot", app.jet2_flight_bot, app.JET2_FLIGHT_TOKEN))
+            configured_clients.append(("Ryanair flight bot", app.ryanair_flight_bot, app.RYANAIR_FLIGHT_TOKEN))
     else:
-        print("JET2_FLIGHT_TOKEN is missing; Jet2 flight bot skipped.", flush=True)
+        print("RYANAIR_FLIGHT_TOKEN is missing; Ryanair flight bot skipped.", flush=True)
 
     tasks = [
         asyncio.create_task(start_client(label, client, token), name=label)
@@ -161,7 +163,7 @@ async def main() -> None:
     ]
 
     await asyncio.gather(*tasks)
-    raise RuntimeError("All configured Jet2 Discord clients stopped.")
+    raise RuntimeError("All configured Ryanair Discord clients stopped.")
 
 
 if __name__ == "__main__":

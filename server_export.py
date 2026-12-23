@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 
 
-REFERENCE_GUILD_ID = 414176899930259467
+
 
 
 def _enabled_permissions(perms: discord.Permissions) -> list[str]:
@@ -146,22 +146,17 @@ def _export_file(guild: discord.Guild) -> discord.File:
 
 
 async def _authorised(app, user: discord.abc.User, guild: discord.Guild) -> bool:
-    if user.id == guild.owner_id:
-        return True
-    try:
-        return await app.bot.is_owner(user)
-    except Exception:
-        return False
+    return guild.id == app.GUILD_ID and user.id == guild.owner_id
 
 
 async def _sync_reference_guild(app) -> None:
-    guild = app.bot.get_guild(REFERENCE_GUILD_ID)
+    guild = app.bot.get_guild(app.GUILD_ID)
     if guild is None:
         return
     try:
-        synced = await app.tree.sync(guild=discord.Object(id=REFERENCE_GUILD_ID))
+        synced = await app.tree.sync(guild=discord.Object(id=app.GUILD_ID))
         print(
-            f"Reference server slash sync complete — {len(synced)} commands in {REFERENCE_GUILD_ID}.",
+            f"Reference server slash sync complete — {len(synced)} commands in {app.GUILD_ID}.",
             flush=True,
         )
     except Exception as error:
@@ -176,7 +171,7 @@ def setup(app):
         return
     app._server_export_loaded = True
 
-    guild_obj = discord.Object(id=REFERENCE_GUILD_ID)
+    guild_obj = discord.Object(id=app.GUILD_ID)
 
     @app_commands.command(
         name="exportserver",
@@ -189,7 +184,7 @@ def setup(app):
 
         if not await _authorised(app, interaction.user, interaction.guild):
             await interaction.response.send_message(
-                "Only this server's owner or the bot owner can export its structure.",
+                "Only this server's owner can export its structure.",
                 ephemeral=True,
             )
             return
@@ -228,13 +223,13 @@ def setup(app):
         await _sync_reference_guild(app)
 
     async def on_guild_join_export_sync(guild: discord.Guild):
-        if guild.id == REFERENCE_GUILD_ID:
+        if guild.id == app.GUILD_ID:
             await _sync_reference_guild(app)
 
     app.bot.add_listener(on_ready_export_sync, "on_ready")
     app.bot.add_listener(on_guild_join_export_sync, "on_guild_join")
 
     print(
-        f"Reference server exporter loaded for guild {REFERENCE_GUILD_ID}: /exportserver + !exportserver",
+        f"Reference server exporter loaded for guild {app.GUILD_ID}: /exportserver + !exportserver",
         flush=True,
     )

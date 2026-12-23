@@ -8,23 +8,27 @@ not stack duplicate rules/help posts.
 """
 
 import asyncio
+from contextvars import ContextVar
+_CHANNEL_OVERRIDE = ContextVar("channel_override", default=None)
 
 import discord
 from discord import app_commands
 
 
-RULES_BANNER = "https://cdn.discordapp.com/attachments/1397863907506389027/1519780475269414912/image.png?ex=6a80b85d&is=6a7f66dd&hm=ca26848d793c64b75e876b4ef1439535ed100d06b952d292b54a28b790b8ab38&"
-VERIFY_HELP_BANNER = "https://cdn.discordapp.com/attachments/1397863907506389027/1519780476003422400/image.png?ex=6a80b85d&is=6a7f66dd&hm=57dafcf6dd20aea5fe026e954ac32dd99e61eae92955fb71df8fab5ed496551e&"
-TRAVEL_ASSISTANT_BANNER = "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474518503494/image.png?ex=6a80b85d&is=6a7f66dd&hm=0c9c10a2401513fe6116789848f55fb8ba54751fbc853b1c994ef49c0d57f7ba&"
-RYANAIR_HELP_BANNER = "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474871091210/image.png?ex=6a80b85d&is=6a7f66dd&hm=c246560c3d24e739b4dc5aa69b8178b66ed285b964c2f093168b57f5d427138f&"
+RULES_BANNER = ""
+VERIFY_HELP_BANNER = ""
+TRAVEL_ASSISTANT_BANNER = ""
+RYANAIR_HELP_BANNER = ""
 
-ROBLOX_GROUP_ID = 35660093
-ROBLOX_GROUP_URL = f"https://www.roblox.com/groups/{ROBLOX_GROUP_ID}/Ryanair"
+ROBLOX_GROUP_URL = ""
 BLOXLINK_URL = "https://blox.link/"
 STATE_KEY = "_channel_announcements_messages_v1"
 
 
 def _channel(guild, name):
+    override = _CHANNEL_OVERRIDE.get()
+    if override is not None:
+        return override.get(name)
     return discord.utils.get(guild.text_channels, name=name)
 
 
@@ -53,7 +57,7 @@ async def _record(app, channel, messages):
 
 
 def _brand_footer(embed):
-    embed.set_footer(text="Ryanair • More Choice. Lower Fares. Great Care.")
+    embed.set_footer(text="Ryanair Virtual • Digital Operations")
     return embed
 
 
@@ -117,18 +121,20 @@ def _rules_embed(app, guild):
     ]
     for title, text in rules:
         embed.add_field(name=title, value=text, inline=False)
-    embed.set_image(url=RULES_BANNER)
+    app.apply_configured_banner(embed, guild, "general")
     return _brand_footer(embed)
 
 
 class VerifyHelpView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, app):
         super().__init__(timeout=None)
+        if not app.RYANAIR_ROBLOX_GROUP_URL:
+            return
         self.add_item(
             discord.ui.Button(
                 label="Roblox Group",
                 style=discord.ButtonStyle.link,
-                url=ROBLOX_GROUP_URL,
+                url=app.RYANAIR_ROBLOX_GROUP_URL,
             )
         )
 
@@ -212,7 +218,7 @@ def _verify_embed(app, guild):
         description=(
             "**Follow the steps below to complete the verification process:**\n\n"
             f"**1:** Make sure that you have joined our Roblox group, **Ryanair**.\n"
-            f"🔗 {ROBLOX_GROUP_URL}\n\n"
+            f"🔗 {app.RYANAIR_ROBLOX_GROUP_URL or 'Group link not configured yet.'}\n\n"
             "**2:** Link your account with **@Bloxlink** by following the instructions outlined on their website.\n"
             f"🔗 {BLOXLINK_URL}\n\n"
             f"**3:** Run the `/verify` command in {verify_text}.\n\n"
@@ -237,7 +243,7 @@ def _travel_embed(app, guild):
         ),
         color=app.RYANAIR_BLUE,
     )
-    embed.set_image(url=TRAVEL_ASSISTANT_BANNER)
+    app.apply_configured_banner(embed, guild, "general")
     return _brand_footer(embed)
 
 
@@ -268,7 +274,7 @@ def _help_centre_embed(app, guild):
         ),
         color=app.RYANAIR_BLUE,
     )
-    embed.set_image(url=RYANAIR_HELP_BANNER)
+    app.apply_configured_banner(embed, guild, "general")
     return _brand_footer(embed)
 
 
@@ -287,9 +293,10 @@ async def _publish_verify_help(app, guild):
     if not channel:
         return False, "#verify-help was not found"
     await _remove_previous(app, channel)
-    banner = await channel.send(VERIFY_HELP_BANNER)
-    body = await channel.send(embed=_verify_embed(app, guild), view=VerifyHelpView())
-    await _record(app, channel, [banner, body])
+    embed = _verify_embed(app, guild)
+    app.apply_configured_banner(embed, guild, "general")
+    body = await channel.send(embed=embed, view=VerifyHelpView(app))
+    await _record(app, channel, [body])
     return True, channel.mention
 
 
@@ -322,16 +329,20 @@ async def _publish_help(app, guild):
     return True, channel.mention
 
 
-async def publish_all(app, guild):
-    results = []
-    for publisher in (_publish_rules, _publish_verify_help, _publish_travel, _publish_help):
-        try:
-            ok, detail = await publisher(app, guild)
-            results.append((ok, detail))
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            results.append((False, f"{type(exc).__name__}: {str(exc)[:160]}"))
-        await asyncio.sleep(0.25)
-    return results
+async def publish_all(app, guild, *, channels=None):
+    token = _CHANNEL_OVERRIDE.set(channels)
+    try:
+        results = []
+        for publisher in (_publish_rules, _publish_verify_help, _publish_travel, _publish_help):
+            try:
+                ok, detail = await publisher(app, guild)
+                results.append((ok, detail))
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                results.append((False, f"{type(exc).__name__}: {str(exc)[:160]}"))
+            await asyncio.sleep(0.25)
+        return results
+    finally:
+        _CHANNEL_OVERRIDE.reset(token)
 
 
 def setup(app):

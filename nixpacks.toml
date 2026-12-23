@@ -1,4 +1,4 @@
-# Jet2.rblx Discord bot — Railway/Nixpacks configuration
+# Ryanair Virtual Discord bot — Railway/Nixpacks configuration
 
 [phases.setup]
 nixPkgs = ["...", "ffmpeg", "deno"]

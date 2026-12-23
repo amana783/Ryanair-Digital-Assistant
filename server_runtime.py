@@ -5,8 +5,8 @@ def setup(app):
     import role_sync
     role_sync.setup(app)
 
-    import server_layout_v17
-    server_layout_v17.setup(app)
+    import server_setup_2026
+    server_setup_2026.setup(app)
 
     import ticket_grammar_access
     ticket_grammar_access.setup(app)
@@ -32,10 +32,8 @@ def setup(app):
     import aideal_toggle
     aideal_toggle.setup(app)
 
-    import server_export
-    server_export.setup(app)
 
     print(
-        "Ryanair server sync ready: V17 + ticket grammar + /channel announcements; remote /massrole purge verification loaded.",
+        "Ryanair server sync ready: 2026 owner-only setup + ticket grammar + /channel announcements; remote /massrole purge verification loaded.",
         flush=True,
     )

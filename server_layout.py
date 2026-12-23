@@ -1,4 +1,4 @@
-"""Professional Jet2 Discord server rebuild and rank-locked channel layout.
+"""Professional Ryanair Discord server rebuild and rank-locked channel layout.
 
 /setupserver is intentionally destructive for channels: it preserves an existing
 Staff Hub category/channel, removes other channels/categories, then creates the
@@ -111,7 +111,7 @@ def _public_overwrites(guild: discord.Guild, *, read_only=False):
         "Verified",
         "Member",
         "Passenger",
-        "Jet2 News",
+        "Ryanair News",
     }:
         role = _role(guild, role_name)
         if role:
@@ -182,7 +182,7 @@ async def _ensure_roles(app, guild: discord.Guild, actor) -> tuple[list[str], li
                     permissions=normal_permissions,
                     hoist=spec.get("hoist", False),
                     mentionable=spec.get("mentionable", False),
-                    reason=f"Professional Jet2 server rebuild requested by {actor}",
+                    reason=f"Professional Ryanair server rebuild requested by {actor}",
                 )
                 created.append(spec["target"])
             except (discord.Forbidden, discord.HTTPException) as exc:
@@ -219,7 +219,7 @@ async def _ensure_roles(app, guild: discord.Guild, actor) -> tuple[list[str], li
                     permissions=normal_permissions,
                     hoist=hoist,
                     mentionable=mentionable,
-                    reason=f"Professional Jet2 role created by {actor}",
+                    reason=f"Professional Ryanair role created by {actor}",
                 )
                 created.append(name)
             except (discord.Forbidden, discord.HTTPException) as exc:
@@ -269,7 +269,7 @@ async def _ensure_roles(app, guild: discord.Guild, actor) -> tuple[list[str], li
         "5": "Executive Access",
         "4": "Executive Board",
         "3": "Senior Management",
-        "2": "Jet2 Staff Team",
+        "2": "Ryanair Staff Team",
         "1": "Recruitment Talent Pool",
         "ticket_role": "Customer Support Officer",
     }
@@ -325,12 +325,12 @@ async def _create_text(guild, category, name, *, topic=None, read_only=False, ov
         category=category,
         topic=topic,
         overwrites=overwrites if overwrites is not None else category.overwrites,
-        reason="Professional Jet2 server layout",
+        reason="Professional Ryanair server layout",
     )
 
 
 async def _create_category(guild, name, overwrites):
-    return await guild.create_category(name, overwrites=overwrites, reason="Professional Jet2 server layout")
+    return await guild.create_category(name, overwrites=overwrites, reason="Professional Ryanair server layout")
 
 
 async def _build_layout(app, guild: discord.Guild, preserve_ids):
@@ -344,15 +344,15 @@ async def _build_layout(app, guild: discord.Guild, preserve_ids):
     information = await _create_category(guild, "Information", _public_overwrites(guild))
     for name, topic in [
         ("rules", "Official community rules and conduct."),
-        ("information", "Jet2 Roblox community information."),
-        ("jet2-help", "Frequently asked questions and help."),
+        ("information", "Ryanair Roblox community information."),
+        ("ryanair-help", "Frequently asked questions and help."),
         ("travel-assistant", "Ask for travel and community assistance."),
     ]:
         created[name] = await _create_text(guild, information, name, topic=topic)
 
     bulletin = await _create_category(guild, "Bulletin", _public_overwrites(guild, read_only=True))
     for name, topic in [
-        ("announcements", "Official Jet2 community announcements."),
+        ("announcements", "Official Ryanair community announcements."),
         ("press-releases", "Official press releases and major updates."),
         ("development", "Development progress and release notes."),
         ("careers", "Community staffing and application notices."),
@@ -383,8 +383,8 @@ async def _build_layout(app, guild: discord.Guild, preserve_ids):
     created["community-posts"] = await _create_text(guild, community, "community-posts", topic="Community posts and discussion.")
 
     voice = await _create_category(guild, "Community Voice", _public_overwrites(guild))
-    created["voice-chat"] = await guild.create_voice_channel("Voice Chat", category=voice, reason="Professional Jet2 server layout")
-    created["voice-chat-2"] = await guild.create_voice_channel("Voice Chat 2", category=voice, reason="Professional Jet2 server layout")
+    created["voice-chat"] = await guild.create_voice_channel("Voice Chat", category=voice, reason="Professional Ryanair server layout")
+    created["voice-chat-2"] = await guild.create_voice_channel("Voice Chat 2", category=voice, reason="Professional Ryanair server layout")
 
     # Recruitment / trainee area — Level 1+.
     recruitment_access = _roles_at_or_above(app, 1)
@@ -422,8 +422,8 @@ async def _build_layout(app, guild: discord.Guild, preserve_ids):
 
     executive_names = set(app.ROLE_LEVEL_NAMES.get(5, set())) | {
         "Group Chief Operating Officer",
-        "Jet2 DAC Chief Executive Officer",
-        "Jet2 UK Chief Executive Officer",
+        "Ryanair DAC Chief Executive Officer",
+        "Ryanair UK Chief Executive Officer",
         "Buzz Chief Executive Officer",
         "Malta Air Chief Executive Officer",
         "Lauda Europe Chief Executive Officer",
@@ -537,7 +537,7 @@ def setup(app):
 
     @app_commands.command(
         name="setupserver",
-        description="Rebuild the Jet2 server layout and rank locks (Owner only)",
+        description="Rebuild the Ryanair server layout and rank locks (Owner only)",
     )
     async def setupserver_rebuild(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -547,7 +547,7 @@ def setup(app):
 
         guild = interaction.guild
         if not guild:
-            await interaction.followup.send("Run this inside the Jet2 server.", ephemeral=True)
+            await interaction.followup.send("Run this inside the Ryanair server.", ephemeral=True)
             return
         me = guild.me
         required = me and me.guild_permissions.manage_channels and me.guild_permissions.manage_roles
@@ -561,7 +561,7 @@ def setup(app):
         # Warn in DM before any destructive changes begin.
         try:
             await interaction.user.send(
-                "Jet2 server rebuild started. Existing **Staff Hub** is being preserved; other channels/categories are being replaced."
+                "Ryanair server rebuild started. Existing **Staff Hub** is being preserved; other channels/categories are being replaced."
             )
         except (discord.Forbidden, discord.HTTPException):
             pass
@@ -588,7 +588,7 @@ def setup(app):
             layout_failure = f"{type(exc).__name__}: {exc}"
 
         summary = (
-            "Jet2 server rebuild finished.\n\n"
+            "Ryanair server rebuild finished.\n\n"
             f"Roles created: **{len(created_roles)}**\n"
             f"Roles normalised: **{len(updated_roles)}**\n"
             f"Old channels/categories removed: **{len(deleted)}**\n"

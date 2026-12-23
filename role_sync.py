@@ -20,17 +20,17 @@ SECTIONS = [
         ("Chairman & Group CEO", 0xF1C933, "owner", True, {"Group Chief Executive Officer"}),
         ("Vice Chairman", 0xD4AF37, "owner", True, set()),
         ("Group Chief Operating Officer", 0x073590, "executive", True, {"Chief Operating Officer"}),
-        ("Ryanair DAC Chief Executive Officer", 0x073590, "executive", True, {"Head of Jet2.rblx", "Head of Jet2"}),
-        ("Ryanair UK Chief Executive Officer", 0x2563EB, "executive", True, {"Head of Jet2holidays", "Head of Jet2 Holidays"}),
+        ("Ryanair DAC Chief Executive Officer", 0x073590, "executive", True, {"Head of Ryanair Roblox", "Head of Ryanair"}),
+        ("Ryanair UK Chief Executive Officer", 0x2563EB, "executive", True, {"Head of Ryanair UK", "Head of Ryanair UK"}),
         ("Buzz Chief Executive Officer", 0xF2C300, "executive", True, set()),
-        ("Malta Air Chief Executive Officer", 0xD71920, "executive", True, set()),
-        ("Lauda Europe Chief Executive Officer", 0xE31E24, "executive", True, set()),
+        ("Malta Air Chief Executive Officer", 0x073590, "executive", True, set()),
+        ("Lauda Europe Chief Executive Officer", 0x031B4E, "executive", True, set()),
         ("Executive Board", 0x082B73, "executive", True, {"Executive Management Team", "Group Chief Financial Officer", "Group Chief People Officer"}),
         ("Executive Access", 0x031B4E, "owner", True, {"🔒"}),
     ]),
     ("━━━━━━━━ RYANAIR GROUP AIRLINES ━━━━━━━━", [
         ("Ryanair DAC", 0x073590, "tag", True, set()), ("Ryanair UK", 0x2563EB, "tag", True, set()),
-        ("Buzz", 0xF2C300, "tag", True, set()), ("Malta Air", 0xD71920, "tag", True, set()), ("Lauda Europe", 0xE31E24, "tag", True, set()),
+        ("Buzz", 0xF2C300, "tag", True, set()), ("Malta Air", 0x073590, "tag", True, set()), ("Lauda Europe", 0x031B4E, "tag", True, set()),
     ]),
     ("━━━━━━━━ DIRECTORS ━━━━━━━━", [
         ("Director of Operations", 0x0B3B8F, "director", True, {"Director of Flight Operations", "Director of Engineering", "Head of Airline Operations", "Head of Flight Operations"}),
@@ -63,11 +63,11 @@ SECTIONS = [
     ("━━━━━━━━ SUPPORT, RECRUITMENT & DIGITAL ━━━━━━━━", [
         ("Customer Support Officer", 0x38BDF8, "staff", True, set()), ("Recruitment Officer", 0xF472B6, "staff", False, set()),
         ("Developer", 0x2563EB, "staff", True, set()), ("Events Officer", 0xA855F7, "staff", False, set()),
-        ("Ryanair Staff Team", 0x073590, "staff", True, {"Jet2.rblx Staff Team", "Jet2 Staff Team"}),
+        ("Ryanair Staff Team", 0x073590, "staff", True, {"Ryanair Roblox Staff Team", "Ryanair Staff Team"}),
     ]),
     ("━━━━━━━━ RECRUITMENT & COMMUNITY ━━━━━━━━", [
-        ("Recruitment Talent Pool", 0xF9A8D4, "base", False, set()), ("Ryanair Priority", 0xF1C933, "base", False, {"Jet2.rblx Priority"}),
-        ("Community Member", 0x94A3B8, "base", False, {"Jet2.rblx Club Member"}), ("Passenger", 0x64748B, "base", False, {"Passanger"}),
+        ("Recruitment Talent Pool", 0xF9A8D4, "base", False, set()), ("Ryanair Priority", 0xF1C933, "base", False, {"Ryanair Roblox Priority"}),
+        ("Community Member", 0x94A3B8, "base", False, {"Ryanair Roblox Club Member"}), ("Passenger", 0x64748B, "base", False, {"Passanger"}),
     ]),
 ]
 
@@ -79,8 +79,8 @@ def setup(app):
     perms = {"base": app.BASE_MEMBER_PERMISSIONS, "staff": app.STAFF_PERMISSIONS, "lead": app.TEAM_LEAD_PERMISSIONS,
              "director": app.DIRECTOR_PERMISSIONS, "executive": app.EXECUTIVE_PERMISSIONS, "owner": app.OWNER_PERMISSIONS,
              "tag": app.TAG_PERMISSIONS}
-    blueprints = [app.role_spec("Ryanair Digital Assistant", {"Jet2.rblx Digital Assistant", "Jet2 Digital Assistant"},
-                                app.JET2_YELLOW, app.STAFF_PERMISSIONS, hoist=True, create_if_missing=False)]
+    blueprints = [app.role_spec("Ryanair Digital Assistant", {"Ryanair Roblox Digital Assistant", "Ryanair Digital Assistant"},
+                                app.RYANAIR_YELLOW, app.STAFF_PERMISSIONS, hoist=True, create_if_missing=False)]
     for divider, roles in SECTIONS:
         blueprints.append(app.divider_spec(divider))
         for name, colour, tier, hoist, aliases in roles:
