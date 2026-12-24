@@ -2031,6 +2031,54 @@ def _simple_flight_embed(app, flight_id, flight, *, update=False):
     embed.set_footer(text=f"Ryanair Virtual • Flight {flight_id}")
     return embed
 
+_AUTOMATION_ROLE_NAME = "Ryanair Automation"
+
+def _safe_automation_role(app, guild):
+    try:
+        role = guild.get_role(int(_notification_state(app, guild).get("automation_role_id", 0)))
+    except (TypeError, ValueError):
+        return None
+    if not role or role.name != _AUTOMATION_ROLE_NAME or role.managed or role.is_default() or role.permissions.value or role.mentionable:
+        return None
+    if not guild.me or role >= guild.me.top_role:
+        return None
+    if any(role in channel.overwrites for channel in guild.channels):
+        return None
+    return role
+
+async def _ensure_automation_role(app, guild):
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        return
+    state = _notification_state(app, guild)
+    role = _safe_automation_role(app, guild)
+    if not role:
+        if discord.utils.get(guild.roles, name=_AUTOMATION_ROLE_NAME):
+            print("AUTOMATION ROLE SKIPPED: existing untracked or unsafe role", flush=True)
+            return
+        role = await guild.create_role(name=_AUTOMATION_ROLE_NAME, permissions=discord.Permissions.none(),
+            hoist=True, mentionable=False, colour=discord.Colour(0xEAC936),
+            reason="Owner-requested display role for bots only")
+        state["automation_role_id"] = str(role.id)
+        app.save_data()
+    if not role.hoist:
+        role = await role.edit(hoist=True, reason="Display bots separately")
+    target = guild.me.top_role.position - 1
+    if target > 0 and role.position != target:
+        try:
+            role = await role.edit(position=target, reason="Place automation group near top")
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"AUTOMATION ROLE POSITION ERROR {type(exc).__name__}", flush=True)
+    bots = [member for member in guild.members if member.bot]
+    assigned = 0
+    for member in bots:
+        try:
+            if role not in member.roles:
+                await member.add_roles(role, reason="Bot-only automation display group")
+            assigned += 1
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"AUTOMATION MEMBER ERROR type={type(exc).__name__}", flush=True)
+    print(f"AUTOMATION ROLE READY assigned={assigned}/{len(bots)} hoisted={role.hoist} position={role.position}", flush=True)
+
 def setup_simple_flights(app):
     if getattr(app, "_simple_flights_loaded", False):
         return
@@ -2276,10 +2324,13 @@ def setup_simple_flights(app):
                 except Exception as exc:
                     print(f"FLIGHT NOTIFICATION ERROR type={type(exc).__name__}; posting without pings", flush=True)
                     roles = []
-                msg = await departures.send(content=" ".join(r.mention for r in roles) if roles else None,
+                here_enabled = departures.permissions_for(guild.me).mention_everyone
+                mentions = (["@here"] if here_enabled else []) + [r.mention for r in roles]
+                msg = await departures.send(content=" ".join(mentions) or None,
                     embed=_simple_flight_embed(app, fid, flight),
                     view=app.FlightLinkView(None, event_url),
-                    allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=roles, replied_user=False))
+                    allowed_mentions=discord.AllowedMentions(everyone=here_enabled, users=False, roles=roles, replied_user=False))
+                print(f"FLIGHT ANNOUNCEMENT READY here={here_enabled} notification_roles={len(roles)}", flush=True)
             except Exception as exc:
                 print(f"FLIGHT CREATE ERROR stage=departure type={type(exc).__name__} code={getattr(exc, 'code', None)}", flush=True)
                 try:
@@ -2303,7 +2354,10 @@ def setup_simple_flights(app):
             except Exception as exc:
                 print(f"FLIGHT REACTION ERROR type={type(exc).__name__}", flush=True)
             cover_note = "" if image else " The optional event cover was unavailable."
-            await interaction.followup.send(f"Flight **{fid}** created: {route}. Event and departure posted. Update it with /status.{cover_note}{save_note}", ephemeral=True)
+            ping_note = f" Notified {'@here and ' if here_enabled else ''}{len(roles)} opt-in role(s)." if here_enabled or roles else " No notification pings could be sent."
+            if not here_enabled:
+                ping_note += " The bot lacks Mention Everyone permission in #departures."
+            await interaction.followup.send(f"Flight **{fid}** created: {route}. Event and departure posted.{ping_note} Update it with /status.{cover_note}{save_note}", allowed_mentions=discord.AllowedMentions.none(), ephemeral=True)
 
     @simple_create.error
     async def simple_create_error(interaction, error):
@@ -2470,5 +2524,20 @@ def setup_simple_flights(app):
                 app._notification_view_registered = True
             ok, detail = await ensure_notification_panel(guild)
             print(f"NOTIFICATION ROLE PANEL {'READY' if ok else 'SKIPPED'}: {detail}", flush=True)
+            try:
+                await _ensure_automation_role(app, guild)
+            except Exception as exc:
+                print(f"AUTOMATION ROLE ERROR type={type(exc).__name__}", flush=True)
     app.bot.event(on_ready)
+
+    async def assign_new_automation_role(member):
+        if member.guild.id != app.GUILD_ID or not member.bot:
+            return
+        role = _safe_automation_role(app, member.guild)
+        if role and role not in member.roles:
+            try:
+                await member.add_roles(role, reason="New bot joined the automation group")
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                print(f"AUTOMATION JOIN ERROR type={type(exc).__name__}", flush=True)
+    app.bot.add_listener(assign_new_automation_role, "on_member_join")
     print("SIMPLE FLIGHTS READY: createflight, status, opt-in role pings, boarded event cleanup.", flush=True)
