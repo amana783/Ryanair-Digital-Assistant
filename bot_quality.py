@@ -243,7 +243,8 @@ def setup(app):
                     _command_line(
                         "connect", "closerequest", "close", "onhold",
                         "ticketnote", "ticketsummary", "requeststaff", "anonreply",
-                        "aideal", "say", "supporttickets",
+                        "aideal", "say", "supporttickets", "ticketpreset welcome", "ticketpreset pause", "ticketpreset new-staff",
+                        "ticketpreset update", "ticketpreset resolved",
                     ),
                 )
             ]
@@ -252,7 +253,7 @@ def setup(app):
                     "Management Ticket Tools",
                     _command_line(
                         "forceopen", "ticketrename", "tickettransfer", "ticketpriority",
-                        "ticketban", "ticketunban", "snippetadd", "snippetdelete", "pingstaff",
+                        "ticketban", "ticketunban", "pingstaff",
                     ),
                 ))
             if level >= 5:
