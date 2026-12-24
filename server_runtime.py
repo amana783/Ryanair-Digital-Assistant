@@ -17,29 +17,32 @@ from server_layout_v4 import EXTRA_LEVEL_ROLES
 PUBLIC_READ = {
     "ryanair-regulations", "rules", "information", "website", "verify-help",
     "ryanair-help", "travel-assistant", "announcements", "press-releases",
-    "development", "careers", "off-topic-announcements", "boosters",
+    "development", "careers", "off-topic-announcements",
     "departures", "community-events", "support", "support-faq",
 }
+BOOSTER_CHANNELS = {"boosters", "booster-chat", "booster-channel"}
+BOOSTER_NAMES = {"server booster", "server boosters", "booster", "boosters", "ryanair booster", "ryanair boosters"}
+
 PRIVATE_CHANNELS = {
-    "staff-announcements": ("staff", "management"),
-    "staff-resources": ("staff", "management"),
+    "staff-announcements": ("staff", "senior"),
+    "staff-resources": ("staff", "senior"),
     "staff-points": ("staff", "management"),
     "staff-chat": ("staff", "staff"),
     "staff-commands": ("staff", "staff"),
     "staff-absence": ("staff", "staff"),
     "management": ("management", "management"),
-    "management-announcements": ("management", "directors"),
+    "management-announcements": ("management", "senior"),
     "directors": ("directors", "directors"),
     "executive": ("executives", "executives"),
     "flight-operations": ("flight", "flight"),
-    "flight-schedule": ("flight", "management"),
-    "flight-assignments": ("flight", "management"),
+    "flight-schedule": ("flight", "flight-publish"),
+    "flight-assignments": ("flight", "flight-publish"),
     "flight-reports": ("flight", "flight"),
     "cabin-operations": ("cabin", "cabin"),
     "ground-operations": ("ground", "ground"),
     "recruitment-training": ("recruitment", "recruitment"),
     "people-recruitment": ("recruitment", "recruitment"),
-    "training-schedule": ("recruitment", "management"),
+    "training-schedule": ("recruitment", "careers-publish"),
     "staff-applications": ("recruitment", "recruitment"),
     "customer-support": ("support", "support"),
     "support-team": ("support", "support"),
@@ -69,16 +72,81 @@ def _existing_access(app):
         "Ryanair Roblox Staff Team", "Ryanair Staff Team", "Staff",
         "SEP Instructor", "Line Training Captain",
     }
+    senior = directors | {"Senior Management", "Senior Manager", "Executive Management Team"}
+    careers_publish = senior | {
+        "Director of People & Recruitment", "Director of Recruitment & Human Resources",
+        "Director of Recruitment & People", "Director of Talent", "Director of Training",
+        "Human Resources Manager", "Human Resources Officer", "Recruitment Manager",
+        "Recruitment Assessor", "Recruitment Officer", "Training Manager", "Careers Manager",
+        "Careers Officer", "Careers Team", "Careers Staff", "Recruitment Team",
+    }
+    development_publish = senior | {
+        "Developer", "Senior Developer", "Development Manager", "Director of Digital Development",
+        "Development Team", "Development Staff", "Digital Development Team",
+    }
+    flight_publish = senior | {
+        "Flight Operations Dispatcher", "Flight Dispatcher", "Airline Operations Manager",
+        "Airport Operations Manager", "Base Manager", "Station Manager", "Base Supervisor",
+        "European Bases Manager", "Chief Pilot", "Director of Flight Operations",
+        "Director of Airport Operations",
+    }
+    support_publish = senior | set(layout16.CORE_SUPPORT) | {
+        "Director of Customer Service", "Director of Customer Experience",
+        "Customer Support Team", "Customer Support Staff", "Support Team", "Support Staff",
+        "Verification Team", "Verification Staff",
+    }
+    community_publish = senior | {
+        "Director of Community", "Events Officer", "Community Affairs Officer",
+        "Community Engagement Officer", "Community Manager", "Events Team",
+    }
+    media_publish = senior | {
+        "Director of Corporate Affairs", "Director of Communications",
+        "Corporate Affairs Manager", "Public Affairs Officer", "Media & Communications Officer",
+        "Media Team", "Media Manager", "Communications Officer", "Chief Marketing Officer",
+    }
     departments = legacy_layout.access_map(app)
     return {
+        "senior": senior, "careers-publish": careers_publish,
+        "development-publish": development_publish, "flight-publish": flight_publish,
+        "support-publish": support_publish, "community-publish": community_publish,
+        "media-publish": media_publish,
         "executives": executives, "directors": directors, "management": management, "staff": staff,
-        "flight": set(departments["flight-operations"]) | directors | {"Line Training Captain", "SEP Instructor"},
+        "flight": set(departments["flight-operations"]) | flight_publish | {"Line Training Captain", "SEP Instructor"},
         "cabin": set(departments["cabin-operations"]) | directors | {"SEP Instructor"},
         "ground": set(departments["ground-operations"]) | directors | {"Security Manager"},
-        "recruitment": set(departments["people-recruitment"]) | directors,
-        "development": set(departments["development-team"]) | directors,
+        "recruitment": set(departments["people-recruitment"]) | careers_publish,
+        "development": set(departments["development-team"]) | development_publish,
         "support": set(layout16.CORE_SUPPORT) | executives,
     }
+
+
+def _publisher_access(name, access):
+    # Exact per-channel editorial teams: generic staff/trainees do not publish.
+    department = {
+        "development": "development-publish",
+        "careers": "careers-publish",
+        "travel-assistant": "flight-publish",
+        "departures": "flight-publish",
+        "ryanair-help": "support-publish",
+        "support": "support-publish",
+        "support-faq": "support-publish",
+        "verify-help": "support-publish",
+        "website": "development-publish",
+        "press-releases": "media-publish",
+        "off-topic-announcements": "community-publish",
+        "community-events": "community-publish",
+    }.get(name, "senior")
+    return set(access[department])
+
+
+def _premium_role(role):
+    return bool(role.is_premium_subscriber())
+
+
+def _booster_role(role, counts):
+    return _premium_role(role) or (
+        not role.managed and counts[role.name] == 1 and role.name.casefold() in BOOSTER_NAMES
+    )
 
 
 def _clone(overwrite):
@@ -100,31 +168,36 @@ def _key(overwrites):
 
 def _plan_channel(app, guild, channel, all_roles, access):
     name = channel.name.casefold()
-    private = name in PRIVATE_CHANNELS
+    booster = name in BOOSTER_CHANNELS
+    private = booster or name in PRIVATE_CHANNELS
     if not private and name not in PUBLIC_READ:
         return None, "unmanaged"
     if app.is_ticket_channel(channel.id):
         return None, "active ticket"
-    if private:
-        viewer_key, publisher_key = PRIVATE_CHANNELS[name]
-        viewers = set(access[viewer_key])
-        publishers = (set(access[publisher_key]) & viewers) if publisher_key else set()
-    else:
-        viewers = None
-        publishers = set(layout16.channel_publishers(app, name)) | access["directors"]
-        if name in {"ryanair-help", "support", "support-faq"}:
-            publishers |= set(layout16.CUSTOMER_SUPPORT_PUBLISHERS)
-        if name == "verify-help":
-            publishers |= set(layout16.CORE_SUPPORT)
     counts = Counter(role.name for role in all_roles)
-    # Duplicate names are ambiguous; never silently grant an unfamiliar role.
     known = {role.id: role for role in all_roles}
-    allowed_roles = {r for r in all_roles if not r.is_default() and not r.managed
-                     and counts[r.name] == 1 and (r.name in publishers or (private and r.name in viewers))}
-    if private and not any(role.name in viewers for role in allowed_roles):
-        return None, "no unambiguous audience roles found"
-    if not private and not allowed_roles:
-        return None, "no unambiguous publisher roles found"
+    if booster:
+        allowed_roles = {r for r in all_roles if not r.is_default() and _booster_role(r, counts)}
+        viewers = publishers = set()
+        if not allowed_roles:
+            return None, "no existing booster role found; channel left unchanged"
+        booster_ids = {r.id for r in allowed_roles}
+    else:
+        if private:
+            viewer_key, publisher_key = PRIVATE_CHANNELS[name]
+            viewers = set(access[viewer_key])
+            publishers = (set(access[publisher_key]) & viewers) if publisher_key else set()
+        else:
+            viewers = None
+            publishers = _publisher_access(name, access)
+        # Duplicate names are ambiguous; never grant an unfamiliar role.
+        allowed_roles = {r for r in all_roles if not r.is_default() and not r.managed
+                         and counts[r.name] == 1 and (r.name in publishers or (private and r.name in viewers))}
+        if private and not any(role.name in viewers for role in allowed_roles):
+            return None, "no unambiguous audience roles found"
+        if not private and not allowed_roles:
+            return None, "no unambiguous publisher roles found"
+        booster_ids = set()
 
     old = channel.overwrites
     # Resolve uncached role overwrite targets against the freshly fetched roles.
@@ -143,8 +216,9 @@ def _plan_channel(app, guild, channel, all_roles, access):
         if target.id == guild.default_role.id or target.id == guild.me.id:
             continue
         role = known.get(target.id) if isinstance(target, discord.Role) else None
-        if role and role.managed:
-            # Integrations/bots and their existing access are not changed.
+        if role and role.managed and (not booster or role.is_bot_managed()):
+            # Preserve bot integrations. For boosters, the native premium role
+            # is explicitly allowed, and other human managed roles are not.
             continue
         if isinstance(target, discord.Member) and (target.bot or target.id == guild.owner_id):
             continue
@@ -156,12 +230,16 @@ def _plan_channel(app, guild, channel, all_roles, access):
             {r.name for r in target.roles if counts[r.name] == 1} if isinstance(target, discord.Member) else set()
         )
         if private:
-            can_view = bool(names & viewers)
-            can_write = bool(names & publishers)
+            if booster:
+                can_view = role.id in booster_ids if role else any(r.id in booster_ids for r in target.roles)
+                can_write = can_view
+            else:
+                can_view = bool(names & viewers)
+                can_write = bool(names & publishers)
             if role:
                 if can_view:
                     # Explicit per-role deny is preserved rather than widened.
-                    if ow.view_channel is not False:
+                    if booster or ow.view_channel is not False:
                         ow.view_channel = True
                         ow.read_message_history = True
                         _send(ow, can_write)
@@ -200,7 +278,7 @@ def _plan_channel(app, guild, channel, all_roles, access):
             updated[guild.me] = bot_ow
     if _key(updated) == _key(old):
         return None, "already compliant"
-    return updated, "private rank lock" if private else "read-only for passengers"
+    return updated, ("booster-role only" if booster else "private rank lock" if private else "department publishers only; everyone else read-only")
 
 
 def _permission_backup(plan):
