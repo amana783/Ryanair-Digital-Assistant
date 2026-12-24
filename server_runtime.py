@@ -761,6 +761,21 @@ def _compose_support(app, messages, system):
                 "2. Link your Roblox account through the server's Bloxlink verification process.\n"
                 "3. Run the verification command in #verify and check your channel access.\n\n"
                 "If your access doesn't update, which of these steps is failing? Please don't share your password or any verification codes.")
+    # Resolve common follow-ups without immediately repeating generic advice.
+    previous_topic = next((t for v in reversed(users[:-1]) if (t := _support_topic(v))), None)
+    topic = _support_topic(question) or previous_topic
+    if topic == "verification" and _support_re.search(r"\b(role|roles|access|verified|linked|channels|nothing happened)\b", normalized):
+        return ("If Bloxlink says you are verified but the channels are still locked, check that the Roblox account you linked is the correct one. "
+                "Refresh Discord, then try the verification command in #verify once more. If your role still does not update, tell support which step succeeded; staff can check the role assignment." + (" [NEEDS_STAFF]" if ticket and len(users) >= 3 else ""))
+    if topic == "technical" and _support_re.search(r"\b(mobile|phone|tablet|pc|desktop|computer|error code|loading)\b", normalized):
+        return ("Thanks for the extra detail. Check whether the problem happens in other Roblox experiences or only at our airport. "
+                "If only our airport is affected, record the exact error or where loading stops and the approximate time. "
+                "Try one clean rejoin; avoid repeatedly reinstalling or sharing any private account details. Which of those cases applies?" + (" [NEEDS_STAFF]" if ticket and len(users) >= 4 else ""))
+    if _support_re.search(r"\b(website|operations hub|staff hub)\b", normalized):
+        return ("Our [Operations Hub](https://ryanair-virtual-ops-hub.umberbow16.chatgpt.site) contains staff flight operations. "
+                "For new staff access, open a Staff Hub ticket and request a review by Executive Access. Existing staff can privately check their recorded username with /websiteaccess. Never send your password in Discord.")
+    if topic == "flights" and previous_topic == "flights" and _support_re.search(r"\b(join|where|link|airport|time|late)\b", normalized):
+        return "Open #departures or Discord Events, select the specific flight and use its published joining instructions. If the departure has already boarded or closed, wait for the next published event; the assistant cannot reopen boarding."
     # Assemble distinct answers for clearly separate questions rather than
     # guessing a single topic from the entire message.
     parts = [p.strip() for p in _support_re.split(r"\?\s+|\n+|\b(?:and also|also how|also where|also when)\b", question, flags=_support_re.I) if p.strip()]
@@ -886,7 +901,7 @@ def setup_ticket_welcome_upgrade(app):
             if chat is not None:
                 perms = chat.permissions_for(guild.me)
                 if perms.send_messages and perms.embed_links:
-                    app.welcome_config[str(guild.id)] = {"channel_id": chat.id, "banner_url": BANNER_PRESETS["general"]}
+                    app.welcome_config[str(guild.id)] = {"channel_id": chat.id, "banner_url": BANNER_PRESETS["ryanair"]}
                     app.welcome_config[marker] = True
                     app.save_data()
                     print("WELCOME CHAT READY: #chat enabled for new members.", flush=True)
@@ -922,7 +937,8 @@ def setup_ticket_welcome_upgrade(app):
             color=app.RYANAIR_BLUE, timestamp=app.now())
         embed.set_thumbnail(url=member.display_avatar.url)
         embed.set_footer(text=f"Ryanair Virtual • Member {guild.member_count}")
-        banner = config.get("banner_url") or BANNER_PRESETS["general"]
+        banner = (BANNER_PRESETS["ryanair"] if channel.name == "chat"
+                  else config.get("banner_url") or BANNER_PRESETS["ryanair"])
         if banner:
             embed.set_image(url=banner)
         try:
@@ -1623,10 +1639,57 @@ def setup_community_panels(app):
             return True, f"#website Operations Hub panel updated (message {message.id})"
 
     previous_publish = announcements_module.publish_all
+    publish_lock = asyncio.Lock()
+
+    async def remove_duplicate_information(guild, channels=None):
+        """Remove older identical bot-authored panel copies, not conversation."""
+        state = app.branding_config.get(str(guild.id), {})
+        tracked = state.get(announcements_module.STATE_KEY, {})
+        removed = 0
+        for name in ("rules", "verify-help", "travel-assistant", "ryanair-help", "website"):
+            channel = (channels.get(name) if channels is not None else discord.utils.get(guild.text_channels, name=name))
+            if not isinstance(channel, discord.TextChannel):
+                continue
+            ids = tracked.get(name, [])
+            if name == "website":
+                entry = state.get("_website_panel_v2", {})
+                ids = [entry.get("message_id")] if entry.get("channel_id") == channel.id else []
+            keep = {int(i) for i in ids if i and str(i).isdigit()}
+            if not keep or not channel.permissions_for(guild.me).read_message_history:
+                continue
+            def signatures(msg):
+                return {(e.title, " ".join((e.description or "").split()), tuple((f.name, f.value) for f in e.fields))
+                        for e in msg.embeds if e.title and (e.description or e.fields)}
+            try:
+                live = set()
+                for mid in keep:
+                    message = await channel.fetch_message(mid)
+                    if message.author.id == app.bot.user.id:
+                        live.update(signatures(message))
+                if not live:
+                    continue
+                async for message in channel.history(limit=200):
+                    if message.id in keep or message.author.id != app.bot.user.id:
+                        continue
+                    sig = signatures(message)
+                    # Only identical substantive messages belonging to this bot.
+                    # No standalone banners, user posts, or ordinary announcements.
+                    if sig and sig <= live:
+                        try:
+                            await message.delete()
+                            removed += 1
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            continue
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                continue
+        print(f"INFORMATION PANEL DEDUP: {removed} identical bot copies removed", flush=True)
+
     async def publish_with_website(current_app, guild, *, channels=None):
-        results = await previous_publish(current_app, guild, channels=channels)
-        results.append(await publish_website(guild, channels))
-        return results
+        async with publish_lock:
+            results = await previous_publish(current_app, guild, channels=channels)
+            results.append(await publish_website(guild, channels))
+            await remove_duplicate_information(guild, channels)
+            return results
     announcements_module.publish_all = publish_with_website
 
     group = app.tree.get_command("channel", guild=discord.Object(id=app.GUILD_ID))
@@ -1871,7 +1934,7 @@ def setup_community_panels(app):
                                 state["next_quote"] = now + SEVEN_DAYS
                                 app.save_data()
                             embed.set_footer(text="Ryanair Virtual • Community")
-                            embed.set_image(url=BANNER_PRESETS["general"])
+                            embed.set_image(url=BANNER_PRESETS["announcements"])
                             ping = low and channel.permissions_for(guild.me).mention_everyone
                             if ping:
                                 await channel.send(content="@everyone", embed=embed, allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False, replied_user=False))
@@ -1889,6 +1952,12 @@ def setup_community_panels(app):
         await old_ready()
         guild = app.bot.get_guild(app.GUILD_ID)
         if guild:
+            branding = app.branding_config.setdefault(str(guild.id), {})
+            if not branding.get("_dedup_information_v1"):
+                results = await publish_with_website(app, guild)
+                if results and all(success for success, _ in results):
+                    branding["_dedup_information_v1"] = True
+                    app.save_data()
             ok, detail = await publish_website(guild)
             print(f"WEBSITE PANEL {'READY' if ok else 'SKIPPED'}: {detail}", flush=True)
         task = getattr(app, "_community_updates_task", None)
