@@ -291,12 +291,35 @@ def _help_centre_embed(app, guild):
     return _brand_footer(embed)
 
 
+def _banner_first(body, banner_url=None):
+    """One visual header and one readable content embed, with controls below."""
+    url = banner_url or getattr(body.image, "url", None)
+    body.set_image(url=None)
+    if not url:
+        return [body]
+    header = discord.Embed(color=body.color)
+    header.set_image(url=url)
+    return [header, body]
+
+
+async def _upsert_owned_panel(app, channel, index, embeds, view=None):
+    previous = list(_state(app, channel.guild).get(channel.name, []))
+    if len(previous) > index:
+        try:
+            old = await channel.fetch_message(int(previous[index]))
+        except discord.NotFound:
+            old = None
+        if old is not None and old.author.id == app.bot.user.id:
+            await old.edit(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
+            return old
+    return await channel.send(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def _publish_rules(app, guild):
     channel = _channel(guild, "rules")
     if not channel:
         return False, "#rules was not found"
-    await _remove_previous(app, channel)
-    message = await channel.send(embed=_rules_embed(app, guild))
+    message = await _upsert_owned_panel(app, channel, 0, _banner_first(_rules_embed(app, guild), RULES_BANNER))
     await _record(app, channel, [message])
     return True, channel.mention
 
@@ -305,12 +328,9 @@ async def _publish_verify_help(app, guild):
     channel = _channel(guild, "verify-help")
     if not channel:
         return False, "#verify-help was not found"
-    await _remove_previous(app, channel)
-    embed = _verify_embed(app, guild)
-    embed.set_image(url=VERIFY_HELP_BANNER)
-    _brand_footer(embed)
-    body = await channel.send(embed=embed, view=VerifyHelpView(app))
-    await _record(app, channel, [body])
+    body = _brand_footer(_verify_embed(app, guild))
+    message = await _upsert_owned_panel(app, channel, 0, _banner_first(body, VERIFY_HELP_BANNER), VerifyHelpView(app))
+    await _record(app, channel, [message])
     return True, channel.mention
 
 
@@ -318,12 +338,9 @@ async def _publish_travel(app, guild):
     channel = _channel(guild, "travel-assistant")
     if not channel:
         return False, "#travel-assistant was not found"
-    await _remove_previous(app, channel)
     website_channel = _channel(guild, "website")
-    message = await channel.send(
-        embed=_travel_embed(app, guild),
-        view=TravelScheduleView(website_channel),
-    )
+    message = await _upsert_owned_panel(app, channel, 0, _banner_first(_travel_embed(app, guild), TRAVEL_ASSISTANT_BANNER),
+        TravelScheduleView(website_channel))
     await _record(app, channel, [message])
     return True, channel.mention
 
@@ -332,13 +349,11 @@ async def _publish_help(app, guild):
     channel = _channel(guild, "ryanair-help")
     if not channel:
         return False, "#ryanair-help was not found"
-    await _remove_previous(app, channel)
     website_channel = _channel(guild, "website")
-    intro = await channel.send(embed=_help_intro_embed(app), view=RyanairHelpRequestView(app))
-    centre = await channel.send(
-        embed=_help_centre_embed(app, guild),
-        view=RyanairHelpCentreView(website_channel),
-    )
+    intro = await _upsert_owned_panel(app, channel, 0, _banner_first(_help_intro_embed(app), RYANAIR_HELP_BANNER),
+        RyanairHelpRequestView(app))
+    centre = await _upsert_owned_panel(app, channel, 1, _banner_first(_help_centre_embed(app, guild), BANNER_PRESETS["support"]),
+        RyanairHelpCentreView(website_channel))
     await _record(app, channel, [intro, centre])
     return True, channel.mention
 
@@ -471,8 +486,6 @@ def setup(app):
         embed = discord.Embed(title=title, description=text, color=app.RYANAIR_BLUE)
         embed.set_author(name=airline)
         _brand_footer(embed)
-        if banner:
-            embed.set_image(url=BANNER_PRESETS[banner.value])
         if image:
             if image.content_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
                 await interaction.response.send_message("Please upload a PNG, JPG, GIF or WebP image.", ephemeral=True)
@@ -482,7 +495,8 @@ def setup(app):
                 return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            kwargs = {"embed": embed, "allowed_mentions": discord.AllowedMentions.none()}
+            kwargs = {"embeds": _banner_first(embed, BANNER_PRESETS[banner.value if banner else "general"]),
+                      "allowed_mentions": discord.AllowedMentions.none()}
             if image:
                 suffix = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}[image.content_type]
                 filename = f"announcement.{suffix}"
@@ -496,6 +510,27 @@ def setup(app):
             await interaction.followup.send("I couldn't publish the announcement. Check the channel permissions and try again.", ephemeral=True)
 
     app.tree.add_command(channel_group, guild=guild_obj, override=True)
+
+    # Apply the owner-requested visual refresh exactly once per successfully updated guild.
+    refresh_lock = asyncio.Lock()
+    async def refresh_branded_panels():
+        async with refresh_lock:
+            guild = app.bot.get_guild(app.GUILD_ID)
+            if not guild:
+                return
+            state = _state(app, guild)
+            if state.get("_banner_first_v2"):
+                return
+            try:
+                results = await publish_all(app, guild)
+                ok = sum(1 for success, _ in results if success)
+                print(f"BRANDED PANEL REFRESH {ok}/{len(results)} updated", flush=True)
+                if results and ok == len(results):
+                    state["_banner_first_v2"] = True
+                    app.save_data()
+            except Exception as exc:
+                print(f"BRANDED PANEL REFRESH ERROR type={type(exc).__name__}", flush=True)
+    app.bot.add_listener(refresh_branded_panels, "on_ready")
 
     # Persistent support button for the Ryanair Help message.
     app.bot.add_view(RyanairHelpRequestView(app))
