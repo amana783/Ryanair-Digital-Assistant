@@ -1945,6 +1945,54 @@ def _safe_notification_role(app, guild, key):
             return None
     return role
 
+_REACTION_HEADER_NAME = "REACTION ROLES"
+
+def _safe_notification_header(app, guild):
+    try:
+        role = guild.get_role(int(_notification_state(app, guild).get("header_id", 0)))
+    except (ValueError, TypeError):
+        return None
+    if not role or role.name != _REACTION_HEADER_NAME or role.managed or role.is_default() or role.permissions.value or role.mentionable or role.hoist:
+        return None
+    if not guild.me or role >= guild.me.top_role:
+        return None
+    for channel in guild.channels:
+        overwrite = channel.overwrites.get(role)
+        if overwrite and overwrite.pair()[0].value:
+            return None
+    return role
+
+async def _ensure_notification_layout(app, guild, channel):
+    state = _notification_state(app, guild)
+    header = _safe_notification_header(app, guild)
+    if not header and not discord.utils.get(guild.roles, name=_REACTION_HEADER_NAME):
+        try:
+            header = await guild.create_role(name=_REACTION_HEADER_NAME, permissions=discord.Permissions.none(),
+                mentionable=False, hoist=False, reason="Owner-requested notification role heading")
+            state["header_id"] = str(header.id)
+            app.save_data()
+        except Exception as exc:
+            print(f"NOTIFICATION HEADER ERROR {type(exc).__name__}", flush=True)
+    roles = [r for key in _FLIGHT_ALERT_ROLES if (r := _safe_notification_role(app, guild, key))]
+    if header and roles:
+        try:
+            positions = {role: pos for pos, role in enumerate(reversed(roles), 1)}
+            positions[header] = len(roles) + 1
+            if max(positions.values()) < guild.me.top_role.position and any(r.position != p for r, p in positions.items()):
+                await guild.edit_role_positions(positions=positions, reason="Group opt-in roles below staff")
+        except Exception as exc:
+            print(f"NOTIFICATION ROLE POSITION ERROR {type(exc).__name__}", flush=True)
+    try:
+        if guild.me.guild_permissions.manage_channels and (channel.category_id is not None or channel.position != 0):
+            # Keep the existing verification/read-only permission overwrites when moving.
+            moved = await channel.edit(category=None, position=0, sync_permissions=False,
+                                       reason="Owner-requested top notification channel")
+            channel = moved or await guild.fetch_channel(channel.id)
+    except Exception as exc:
+        print(f"NOTIFICATION CHANNEL MOVE ERROR {type(exc).__name__}", flush=True)
+    print(f"NOTIFICATION ROLE LAYOUT READY top={channel.category_id is None and channel.position == 0} header={bool(header)} roles={len(roles)}", flush=True)
+    return channel
+
 async def _ping_notification_roles(app, channel, keys, embed):
     roles = []
     perms = channel.permissions_for(channel.guild.me)
@@ -2012,12 +2060,25 @@ def setup_simple_flights(app):
                         return
                     await interaction.response.defer(ephemeral=True)
                     try:
-                        if role in interaction.user.roles:
+                        member_roles = {r.id for r in interaction.user.roles}
+                        if role.id in member_roles:
                             await interaction.user.remove_roles(role, reason="Member opted out of notifications")
+                            member_roles.discard(role.id)
                             result = f"Unsubscribed from **{role.name}**."
                         else:
                             await interaction.user.add_roles(role, reason="Member opted in to notifications")
+                            member_roles.add(role.id)
                             result = f"Subscribed to **{role.name}**. Select the same button again to unsubscribe."
+                        try:
+                            header = _safe_notification_header(app, guild)
+                            opted_in = any(r and r.id in member_roles for r in
+                                (_safe_notification_role(app, guild, key) for key in _FLIGHT_ALERT_ROLES))
+                            if header and opted_in and header.id not in member_roles:
+                                await interaction.user.add_roles(header, reason="Notification role heading")
+                            elif header and not opted_in and header.id in member_roles:
+                                await interaction.user.remove_roles(header, reason="No remaining notification roles")
+                        except Exception as exc:
+                            print(f"NOTIFICATION HEADER MEMBERSHIP ERROR {type(exc).__name__}", flush=True)
                     except (discord.Forbidden, discord.HTTPException):
                         result = "The bot couldn't update that notification role. Ask an administrator to check its role permissions."
                     await interaction.followup.send(result, ephemeral=True)
@@ -2079,6 +2140,7 @@ def setup_simple_flights(app):
                         reason="Owner-requested opt-in notification panel")
                 except (discord.Forbidden, discord.HTTPException) as exc:
                     return False, f"Could not create #reaction-roles: {type(exc).__name__}"
+            channel = await _ensure_notification_layout(app, guild, channel)
             perms = channel.permissions_for(guild.me)
             if not perms.send_messages or not perms.embed_links:
                 return False, "Cannot send embeds in #reaction-roles"
@@ -2161,53 +2223,97 @@ def setup_simple_flights(app):
         async with flight_guard:
             fid = _flight_uuid.uuid4().hex[:8].upper()
             banner = BANNER_PRESETS["travel"]
-            image = await app.download_image_bytes(banner)
-            if not image:
-                alternative = await app.download_image_bytes(BANNER_PRESETS["ryanair"])
-                if alternative:
-                    banner, image = BANNER_PRESETS["ryanair"], alternative
+            image = None
             route = f"{origin} → {dest}"
+            # CDN links can expire. Never let a missing optional cover block a flight.
+            for candidate in (BANNER_PRESETS["travel"], BANNER_PRESETS["ryanair"]):
+                try:
+                    data = await asyncio.wait_for(app.download_image_bytes(candidate), timeout=6)
+                    if data and (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
+                                 or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")):
+                        banner, image = candidate, data
+                        break
+                except Exception as exc:
+                    print(f"FLIGHT COVER ERROR type={type(exc).__name__}", flush=True)
+            event_args = dict(name=f"Ryanair Virtual | {route}"[:100],
+                description=f"Roblox virtual airline flight\nRoute: {route}\nStatus: {_FLIGHT_STATUS_LABELS[status]}\nFollow #departures for joining instructions."[:1000],
+                start_time=dt, end_time=dt+_community_timedelta(minutes=app.FLIGHT_EVENT_DURATION_MINUTES),
+                entity_type=discord.EntityType.external, privacy_level=discord.PrivacyLevel.guild_only,
+                location=f"Roblox | {origin}"[:100],
+                reason="Director-approved Ryanair Virtual departure")
             try:
-                event = await guild.create_scheduled_event(name=f"Ryanair Virtual | {route}"[:100],
-                    description=f"Roblox virtual airline flight\nRoute: {route}\nStatus: {_FLIGHT_STATUS_LABELS[status]}\nFollow #departures for joining instructions."[:1000],
-                    start_time=dt, end_time=dt+_community_timedelta(minutes=app.FLIGHT_EVENT_DURATION_MINUTES),
-                    entity_type=discord.EntityType.external, privacy_level=discord.PrivacyLevel.guild_only,
-                    location=f"Roblox | {origin}"[:100], image=image,
-                    reason="Director-approved Ryanair Virtual departure")
-            except (discord.Forbidden, discord.HTTPException, TypeError, ValueError) as exc:
-                await interaction.followup.send(f"Could not create the Discord event ({type(exc).__name__}). No departure was posted.", ephemeral=True)
+                if image:
+                    try:
+                        event = await guild.create_scheduled_event(**event_args, image=image)
+                    except (discord.HTTPException, TypeError, ValueError) as exc:
+                        # A rejected cover is safe to retry without; never retry an uncertain server error.
+                        if isinstance(exc, discord.HTTPException) and exc.status != 400:
+                            raise
+                        print(f"FLIGHT COVER REJECTED type={type(exc).__name__}; retrying without cover", flush=True)
+                        image = None
+                        event = await guild.create_scheduled_event(**event_args)
+                else:
+                    event = await guild.create_scheduled_event(**event_args)
+            except Exception as exc:
+                print(f"FLIGHT CREATE ERROR stage=event type={type(exc).__name__} code={getattr(exc, 'code', None)}", flush=True)
+                detail = "Check the bot's Create Events permission." if isinstance(exc, discord.Forbidden) else "Check event time and server event limits."
+                await interaction.followup.send(f"Could not create the Discord event ({type(exc).__name__}, code {getattr(exc, 'code', 'n/a')}). {detail} No departure was posted.", ephemeral=True)
                 return
-            flight = {"simple_flight":True,"flight_num":fid,"origin":origin,"destination_name":dest,"destination":route,
-                      "airline":"Ryanair Virtual","audience":"pax","departure_time":time[:40],
-                      "departure_time_utc":dt.isoformat(),"date":dt.astimezone(app.UK_TZ).strftime("%Y-%m-%d"),
-                      "status":status,"attendance_emoji":"✈️","image_url":banner,
-                      "scheduled_event_id":str(event.id),"scheduled_event_url":event.url,
-                      "time":app.now().isoformat(),"by":interaction.user.display_name}
             try:
-                role_keys = _flight_notification_keys(status)
-                roles = [r for k in role_keys if (r := _safe_notification_role(app, guild, k)) and departures.permissions_for(r).view_channel and (r.mentionable or departures.permissions_for(guild.me).mention_everyone)]
+                event_url = getattr(event, "url", None) or f"https://discord.com/events/{guild.id}/{event.id}"
+                flight = {"simple_flight":True,"flight_num":fid,"origin":origin,"destination_name":dest,"destination":route,
+                          "airline":"Ryanair Virtual","audience":"pax","departure_time":time[:40],
+                          "departure_time_utc":dt.isoformat(),"date":dt.astimezone(app.UK_TZ).strftime("%Y-%m-%d"),
+                          "status":status,"attendance_emoji":"✈️","image_url":banner,
+                          "scheduled_event_id":str(event.id),"scheduled_event_url":event_url,
+                          "time":app.now().isoformat(),"by":interaction.user.display_name}
+                roles = []
+                try:
+                    for key in _flight_notification_keys(status):
+                        role = _safe_notification_role(app, guild, key)
+                        if role and (role.mentionable or departures.permissions_for(guild.me).mention_everyone):
+                            roles.append(role)
+                except Exception as exc:
+                    print(f"FLIGHT NOTIFICATION ERROR type={type(exc).__name__}; posting without pings", flush=True)
+                    roles = []
                 msg = await departures.send(content=" ".join(r.mention for r in roles) if roles else None,
                     embed=_simple_flight_embed(app, fid, flight),
-                    view=app.FlightLinkView(None, event.url),
+                    view=app.FlightLinkView(None, event_url),
                     allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=roles, replied_user=False))
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except Exception as exc:
+                print(f"FLIGHT CREATE ERROR stage=departure type={type(exc).__name__} code={getattr(exc, 'code', None)}", flush=True)
                 try:
                     await event.delete()
                     rollback = "The new event was removed."
-                except (discord.Forbidden, discord.HTTPException):
+                except Exception:
                     rollback = "The event could not be removed; please check Discord Events."
-                await interaction.followup.send(f"Couldn't post #departures ({type(exc).__name__}). {rollback}", ephemeral=True)
+                await interaction.followup.send(f"Couldn't post #departures ({type(exc).__name__}, code {getattr(exc, 'code', 'n/a')}). {rollback}", ephemeral=True)
                 return
             flight["departures_channel_id"], flight["departures_message_id"] = str(departures.id), str(msg.id)
             app.active_flights[fid] = flight
             app.flight_responses[fid] = {}
-            app.save_data()
+            save_note = ""
+            try:
+                app.save_data()
+            except Exception as exc:
+                print(f"FLIGHT CREATE ERROR stage=save type={type(exc).__name__}", flush=True)
+                save_note = " Warning: saving failed; the flight may not survive a bot restart."
             try:
                 await msg.add_reaction("✈️")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-            cover_note = "" if image else " The banner link is on the embed, but the event cover could not be downloaded."
-            await interaction.followup.send(f"Flight **{fid}** created: {route}. Event and departure posted. Update it with /status.{cover_note}", ephemeral=True)
+            except Exception as exc:
+                print(f"FLIGHT REACTION ERROR type={type(exc).__name__}", flush=True)
+            cover_note = "" if image else " The optional event cover was unavailable."
+            await interaction.followup.send(f"Flight **{fid}** created: {route}. Event and departure posted. Update it with /status.{cover_note}{save_note}", ephemeral=True)
+
+    @simple_create.error
+    async def simple_create_error(interaction, error):
+        exc = getattr(error, "original", error)
+        print(f"FLIGHT CREATE ERROR stage=command type={type(exc).__name__} code={getattr(exc, 'code', None)}", flush=True)
+        message = f"/createflight could not finish ({type(exc).__name__}). Check Discord Events before retrying."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(name="status", description="Update a flight status and notify opt-in members (Director+)")
     @app_commands.describe(status="New flight status", flight="Flight ID (optional if only one active flight)", new_time="Optional revised UK departure time for a delay")
