@@ -1,10 +1,12 @@
 import asyncio
+import importlib
+import math
 import os
 import traceback
 
 import discord
 
-print("RYANAIR LAUNCHER v8 — command repair + bot quality + Ryanair runtime", flush=True)
+print("RYANAIR LAUNCHER v9 — guarded state, isolated modules and primary supervision", flush=True)
 
 
 def _normalise_numeric_env(name: str, default: str | None = None) -> None:
@@ -48,6 +50,23 @@ if os.getenv("DEPARTURES_CHANNEL_ID"):
 
 import bot as app
 
+# Restore persisted state before Discord dispatches its concurrent ready listeners.
+# Reconnects must not replace current in-memory ticket or panel state.
+_original_load_data = app.load_data
+_state_loaded = False
+
+
+def load_data_once():
+    global _state_loaded
+    if _state_loaded:
+        return
+    _original_load_data()
+    _state_loaded = True
+    print("STATE READY — saved state loaded once for this process.", flush=True)
+
+
+app.load_data = load_data_once
+
 # Discord allows a maximum of 100 guild slash commands. The current bot had
 # already filled all 100 slots, which prevented essential commands such as
 # /ping from being registered. Retire the old diagnostic /unconnected command
@@ -61,8 +80,10 @@ app.tree.remove_command("unconnected")
     guild=discord.Object(id=app.GUILD_ID),
 )
 async def ping_command(interaction: discord.Interaction):
+    latency = app.bot.latency
+    latency_text = f"{round(latency * 1000)}ms" if math.isfinite(latency) else "measuring latency"
     await interaction.response.send_message(
-        f"🏓 Pong! Ryanair Digital Assistant is online. `{round(app.bot.latency * 1000)}ms`",
+        f"🏓 Pong! Ryanair Digital Assistant is online. `{latency_text}`",
         ephemeral=True,
     )
 
@@ -71,26 +92,14 @@ print("COMMAND CAPACITY FIX: /unconnected retired; /ping reserved in the 100-com
 # Load critical command fixes independently of the larger runtime chain. This
 # guarantees the current slash-command tree exists before the bot connects even
 # if a later server integration has an error.
-try:
-    import command_slot_swap
-    command_slot_swap.setup(app)
-
-    import channel_announcements
-    channel_announcements.setup(app)
-
-    import bot_quality
-    bot_quality.setup(app)
-
-    import slash_command_repair
-    slash_command_repair.setup(app)
-
-    print(
-        "EARLY BOT QUALITY READY — /channel registered, /massrole removed, polished commands loaded before login.",
-        flush=True,
-    )
-except Exception as exc:
-    print(f"EARLY BOT QUALITY ERROR — {type(exc).__name__}: {exc}", flush=True)
-    traceback.print_exc()
+for module_name in ("command_slot_swap", "channel_announcements", "bot_quality", "slash_command_repair"):
+    try:
+        module = importlib.import_module(module_name)
+        module.setup(app)
+        print(f"STARTUP MODULE READY — {module_name}", flush=True)
+    except Exception as exc:
+        print(f"STARTUP MODULE ERROR — {module_name}: {type(exc).__name__}", flush=True)
+        traceback.print_exc()
 
 # Apply the live Ryanair-only hierarchy and branding before commands are used.
 try:
@@ -139,6 +148,10 @@ async def main() -> None:
     if not app.TOKEN:
         raise RuntimeError("DISCORD_TOKEN is missing from Railway variables.")
 
+    # Fail closed if persisted state cannot be read; never start with empty state
+    # and overwrite existing ticket or configuration records.
+    load_data_once()
+
     configured_clients = [("Ryanair primary bot", app.bot, app.TOKEN)]
 
     if app.AUTOMATION_TOKEN:
@@ -162,8 +175,22 @@ async def main() -> None:
         for label, client, token in configured_clients
     ]
 
-    await asyncio.gather(*tasks)
-    raise RuntimeError("All configured Ryanair Discord clients stopped.")
+    # The host must not report a healthy process when only optional clients survive.
+    # Discord.py handles ordinary network reconnects; a stopped primary is terminal.
+    try:
+        await tasks[0]
+    finally:
+        for task in tasks[1:]:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks[1:], return_exceptions=True)
+        for _, client, _ in configured_clients:
+            if not client.is_closed():
+                try:
+                    await client.close()
+                except Exception as exc:
+                    print(f"CLIENT CLOSE WARNING — {type(exc).__name__}", flush=True)
+    raise RuntimeError("Ryanair primary Discord client stopped; host restart required.")
 
 
 if __name__ == "__main__":
