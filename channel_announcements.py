@@ -15,10 +15,22 @@ import discord
 from discord import app_commands
 
 
-RULES_BANNER = ""
-VERIFY_HELP_BANNER = ""
-TRAVEL_ASSISTANT_BANNER = ""
-RYANAIR_HELP_BANNER = ""
+# Discord refreshes attachment CDN URLs passed in embed image fields.
+BANNER_PRESETS = {
+    "general": "https://cdn.discordapp.com/attachments/1397863907506389027/1516489187443081327/image.png",
+    "travel": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474518503494/image.png",
+    "help": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474871091210/image.png",
+    "rules": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780475269414912/image.png",
+    "verify": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780476003422400/image.png",
+    "careers": "https://cdn.discordapp.com/attachments/1397863907506389027/1519783112614084741/image.png",
+    "ryanair": "https://cdn.discordapp.com/attachments/1397863907506389027/1519783113000226997/image.png",
+    "media": "https://cdn.discordapp.com/attachments/1397863907506389027/1519783113385967776/image.png",
+    "support": "https://cdn.discordapp.com/attachments/1397863907506389027/1519783121115939027/image.png",
+}
+RULES_BANNER = BANNER_PRESETS["rules"]
+VERIFY_HELP_BANNER = BANNER_PRESETS["verify"]
+TRAVEL_ASSISTANT_BANNER = BANNER_PRESETS["travel"]
+RYANAIR_HELP_BANNER = BANNER_PRESETS["help"]
 
 ROBLOX_GROUP_URL = ""
 BLOXLINK_URL = "https://blox.link/"
@@ -121,7 +133,7 @@ def _rules_embed(app, guild):
     ]
     for title, text in rules:
         embed.add_field(name=title, value=text, inline=False)
-    app.apply_configured_banner(embed, guild, "general")
+    embed.set_image(url=RULES_BANNER)
     return _brand_footer(embed)
 
 
@@ -243,7 +255,7 @@ def _travel_embed(app, guild):
         ),
         color=app.RYANAIR_BLUE,
     )
-    app.apply_configured_banner(embed, guild, "general")
+    embed.set_image(url=TRAVEL_ASSISTANT_BANNER)
     return _brand_footer(embed)
 
 
@@ -258,7 +270,8 @@ def _help_intro_embed(app):
         ),
         color=app.RYANAIR_BLUE,
     )
-    return embed
+    embed.set_image(url=RYANAIR_HELP_BANNER)
+    return _brand_footer(embed)
 
 
 def _help_centre_embed(app, guild):
@@ -274,7 +287,7 @@ def _help_centre_embed(app, guild):
         ),
         color=app.RYANAIR_BLUE,
     )
-    app.apply_configured_banner(embed, guild, "general")
+    embed.set_image(url=BANNER_PRESETS["support"])
     return _brand_footer(embed)
 
 
@@ -294,7 +307,8 @@ async def _publish_verify_help(app, guild):
         return False, "#verify-help was not found"
     await _remove_previous(app, channel)
     embed = _verify_embed(app, guild)
-    app.apply_configured_banner(embed, guild, "general")
+    embed.set_image(url=VERIFY_HELP_BANNER)
+    _brand_footer(embed)
     body = await channel.send(embed=embed, view=VerifyHelpView(app))
     await _record(app, channel, [body])
     return True, channel.mention
@@ -350,6 +364,20 @@ def setup(app):
         return
     app._channel_announcements_loaded = True
 
+    # Preserve explicitly configured banners; these are only the default values.
+    for banner_type, preset in {
+        "general": "general",
+        "announcements": "general",
+        "tickets": "support",
+        "modmail": "help",
+        "applications": "careers",
+        "welcome": "ryanair",
+        "flights": "travel",
+        "careers": "careers",
+    }.items():
+        if not app.DEFAULT_BANNERS.get(banner_type):
+            app.DEFAULT_BANNERS[banner_type] = BANNER_PRESETS[preset]
+
     guild_obj = discord.Object(id=app.GUILD_ID)
     app.tree.remove_command("channel", guild=guild_obj)
 
@@ -384,6 +412,88 @@ def setup(app):
             "**Channel announcements refresh complete.**\n\n" + "\n".join(lines),
             ephemeral=True,
         )
+
+
+    @channel_group.command(
+        name="announce",
+        description="Post a branded announcement in a selected channel",
+    )
+    @app_commands.describe(
+        channel="Where to publish the announcement",
+        airline="Airline or department name shown in the embed",
+        title="Heading of the announcement",
+        text="Announcement message",
+        banner="Choose a Ryanair banner (optional)",
+        image="Upload an alternative image (optional)",
+    )
+    @app_commands.choices(banner=[
+        app_commands.Choice(name="General Ryanair", value="general"),
+        app_commands.Choice(name="Travel Assistant", value="travel"),
+        app_commands.Choice(name="Ryanair Help", value="help"),
+        app_commands.Choice(name="Server Rules", value="rules"),
+        app_commands.Choice(name="Verify Help", value="verify"),
+        app_commands.Choice(name="Careers", value="careers"),
+        app_commands.Choice(name="#Ryanair", value="ryanair"),
+        app_commands.Choice(name="Media", value="media"),
+        app_commands.Choice(name="Support", value="support"),
+    ])
+    async def announce(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        airline: str,
+        title: str,
+        text: str,
+        banner: app_commands.Choice[str] | None = None,
+        image: discord.Attachment | None = None,
+    ):
+        if not interaction.guild or interaction.guild.id != app.GUILD_ID or not app.is_server_owner(interaction.user):
+            await interaction.response.send_message(
+                "Only the server owner can publish branded announcements.", ephemeral=True
+            )
+            return
+        if channel.guild.id != interaction.guild.id:
+            await interaction.response.send_message("Choose a channel in this server.", ephemeral=True)
+            return
+        airline, title, text = airline.strip(), title.strip(), text.strip()
+        if not (1 <= len(airline) <= 256 and 1 <= len(title) <= 256 and 1 <= len(text) <= 4096):
+            await interaction.response.send_message(
+                "Enter an airline and title up to 256 characters, and a message up to 4096 characters.",
+                ephemeral=True,
+            )
+            return
+        permissions = channel.permissions_for(interaction.guild.me)
+        if not permissions.send_messages or not permissions.embed_links:
+            await interaction.response.send_message("I lack permission to send embeds in that channel.", ephemeral=True)
+            return
+        if banner and image:
+            await interaction.response.send_message("Choose either a preset banner or a custom image, not both.", ephemeral=True)
+            return
+        embed = discord.Embed(title=title, description=text, color=app.RYANAIR_BLUE)
+        embed.set_author(name=airline)
+        _brand_footer(embed)
+        if banner:
+            embed.set_image(url=BANNER_PRESETS[banner.value])
+        if image:
+            if image.content_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+                await interaction.response.send_message("Please upload a PNG, JPG, GIF or WebP image.", ephemeral=True)
+                return
+            if not permissions.attach_files or image.size > min(interaction.guild.filesize_limit, 8 * 1024 * 1024):
+                await interaction.response.send_message("The image must be at most 8 MB and I need Attach Files permission.", ephemeral=True)
+                return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            kwargs = {"embed": embed, "allowed_mentions": discord.AllowedMentions.none()}
+            if image:
+                suffix = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}[image.content_type]
+                filename = f"announcement.{suffix}"
+                kwargs["file"] = await image.to_file(filename=filename)
+                embed.set_image(url=f"attachment://{filename}")
+            message = await channel.send(**kwargs)
+            await interaction.followup.send(
+                f"Announcement published in {channel.mention}: {message.jump_url}", ephemeral=True
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send("I couldn't publish the announcement. Check the channel permissions and try again.", ephemeral=True)
 
     app.tree.add_command(channel_group, guild=guild_obj, override=True)
 
