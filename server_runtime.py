@@ -484,6 +484,8 @@ def setup(app):
 
     setup_local_support(app)
     setup_ticket_welcome_upgrade(app)
+    setup_advanced_ticket_ops(app)
+    setup_website_onboarding(app)
 
     print("Ryanair server sync ready: non-destructive channel rank locks, ticket presets, setup, grammar and announcements.", flush=True)
 
@@ -865,6 +867,7 @@ def setup_ticket_welcome_upgrade(app):
                 title=f"{emoji(guild, 'document')} Human review requested",
                 description="The assistant has paused. An available support agent can use /connect to take over this ticket.",
                 color=app.RYANAIR_BLUE), allowed_mentions=discord.AllowedMentions.none())
+            await _ping_available_support(app, channel)
     app.ticket_ai_respond = better_ticket_reply
 
     # Activate the requested destination once after bot.py has loaded saved data.
@@ -960,3 +963,584 @@ async def remove_malta_role_markers(guild):
         except (discord.Forbidden, discord.HTTPException, TypeError):
             skipped += 1
     print(f"MALTA ROLE CHECK: {changed} identifiable role marker(s) removed, {skipped} skipped; server emojis retained.", flush=True)
+
+# Ticket acknowledgements, progressive troubleshooting, and Operations Hub.
+import time as _support_time
+
+OPS_HUB = "https://ryanair-virtual-ops-hub.umberbow16.chatgpt.site"
+_RETIRED_FLIGHT_COMMANDS = {"assign", "reassign", "assigned", "report", "shortcut"}
+
+def _explicit_handoff(text):
+    q = " ".join(_support_words(text))
+    return bool(_support_re.search(
+        r"\b(human|real person|human agent|escalate|(?:speak|talk|connect|transfer) (?:me )?(?:to|with) (?:a |the |your )?(?:staff|agent|person|manager)|(?:need|want|request) (?:a |an )?(?:staff member|support agent|manager)|staff assistance|human assistance)\b", q))
+
+def _urgent_review(text):
+    q = " ".join(_support_words(text))
+    return bool(_support_re.search(r"\b(appeal|banned|harassment|bullying|threatened|account hacked|account compromised|stolen account|scammed|blackmail)\b", q))
+
+def _negative_status(text):
+    q = " ".join(_support_words(text))
+    return _explicit_handoff(text) or _urgent_review(text) or bool(_support_re.search(
+        r"\b(not working|still broken|failed|didn t work|doesn t work|not fixed|not resolved|unable to|error|crash(?:ed|es|ing)?|denied|declined|no luck)\b", q))
+
+_FOLLOWUP_GUIDE = {
+    "verification": (
+        "Let's narrow it down. Open #verify and check whether Bloxlink confirms that your Roblox account is linked. If you already linked it, run the server's verification command again. What response does the verification bot show?",
+        "If the link succeeds but Discord channels stay hidden, close and reopen Discord, then check whether the verified/member role appeared. If it hasn't, support needs to inspect your role assignment.",
+        "If verification still fails, please tell the agent which step failed and the exact non-sensitive error message. Never send a password or private code."
+    ),
+    "technical": (
+        "Let's try a different diagnostic. Check whether this happens in every Roblox experience or only this airport. If only this airport is affected, rejoin using the current departure post. Does the problem happen before or after the game loads?",
+        "If the game loads but freezes or disconnects, close other applications, check the connection, and try once more. If you get an error code, share the code and your device type, not your account information.",
+        "If the same error keeps happening, the development/support team should check the airport or session rather than having you retry repeatedly."
+    ),
+    "flights": (
+        "Check the latest #departures post against Discord's Events tab. Make sure the date and UK departure time match the flight you want. Are you missing the announcement, the game link, or the boarding instructions?",
+        "If the announcement exists but the join link fails, confirm the event is still active and the airport has opened. If the event has not started yet, wait for the published boarding update rather than guessing.",
+        "If the link or gate is still unavailable for an active flight, the flight operations or support team needs to confirm the correct details."
+    ),
+    "boarding": (
+        "If you're in the airport already, check the current departure announcement for the gate and check-in instructions. Are you stuck at check-in, security, or the gate?",
+        "Follow the virtual airport team's directions. If the gate is missing or check-in doesn't work, note your flight number and what the virtual airport screen says.",
+        "A staff member at the virtual airport will need to verify the live boarding situation."
+    ),
+    "recruitment": (
+        "Check #careers for the current advertised role and application instructions. If you applied already, have you received an acknowledgement or are you unable to open the form?",
+        "If your application was submitted successfully, avoid submitting duplicates. If the form could not submit, note which part failed and give recruitment the role name.",
+        "Recruitment staff must check individual application status and eligibility; the assistant cannot make hiring decisions."
+    ),
+    "roles": (
+        "Let's check whether the channel is intentionally rank-locked or whether a role is missing. Tell me the channel name and the role you expect to have.",
+        "If you received a role recently, refresh Discord and check your server profile. If your rank is correct but access remains missing, the relevant department needs to inspect its channel permissions.",
+        "Only authorised staff can correct role assignments or channel permissions. I'll request a review rather than suggesting a bypass."
+    ),
+    "support": (
+        "You've already reached support. Please tell me the main issue in one sentence and what you have tried so far; you don't need to repeat any private account details.",
+        "Is there an error, a missing role, a flight issue, an application question, or something else? I can work through the relevant steps with you.",
+        "If these questions haven't identified the issue, a support agent can read the ticket and work through it with you."
+    ),
+    "points": (
+        "Which virtual event or activity is missing from your points record? Include the event name and approximate date, but avoid posting private information.",
+        "Check whether the event was one that awards points and whether the points update has been announced. If the record still looks wrong, staff can inspect it.",
+        "The relevant staff team needs to review the points record; I can't award or change points myself."
+    ),
+    "rules": (
+        "Which specific situation do you want to check? The server's rules in #rules are the source of truth; I won't invent a rule.",
+        "If the written rules don't address your specific situation, describe it without sharing private details. I can help identify which team should review it.",
+        "A moderator should clarify the exact policy rather than relying on a guessed answer."
+    ),
+}
+
+def _guided_answer(app, messages, system):
+    ticket = system == app.TICKET_AI_SYSTEM
+    users = [str(m.get("content", ""))[:3000].strip() for m in messages[-40:] if m.get("role") == "user"]
+    users = [x for x in users if not x.startswith(("A customer named ", "Please introduce ", "Please re-introduce"))]
+    if not users:
+        return None
+    q = users[-1]
+    norm = " ".join(_support_words(q))
+    if norm.startswith(("briefly summarise", "a customer has been waiting")):
+        return None
+    if _explicit_handoff(q) or _urgent_review(q):
+        if ticket:
+            return "I understand. This needs a human support agent. I'll leave the ticket open and alert available authorised support staff so they can review the conversation. [NEEDS_STAFF]"
+        return "This needs a human support agent. Use the support panel to open a ticket and provide the relevant non-sensitive details."
+    if _support_re.search(r"\b(password|token|api key|secret|credit card|verification code|refund|passport|compensation)\b", norm):
+        return None
+    if _support_re.search(r"\b(flight assignment|assign (?:a |the )?(?:flight|staff|crew)|reassign|assigned flight|staff roster|crew roster|flight roster|assignments|ops hub|operations hub)\b", norm):
+        return f"Staff flight assignments and rosters are now managed in the Ryanair Virtual Operations Hub:\n{OPS_HUB}\n\nFor published passenger flights, continue using #departures and Discord Events."
+    if norm in {"thanks", "thank you", "thankyou", "cheers", "okay thanks", "ok thanks", "it worked", "fixed", "sorted", "yes it worked", "all good", "resolved"}:
+        return "Great, I'm glad that's sorted. If anything else comes up, let me know. Your ticket stays open until support closes it."
+    if _support_re.search(r"\b(next flight|flight schedule|upcoming flights|next departure)\b", norm):
+        return None
+    if len(users) < 2:
+        return None
+    topic = _support_topic(q)
+    prior_topics = [_support_topic(p) for p in users[:-1]]
+    previous = next((t for t in reversed(prior_topics) if t in _FOLLOWUP_GUIDE), None)
+    continuation = _negative_status(q) or bool(_support_re.search(
+        r"\b(still|already|i tried|tried|did that|same|yes|no|where|how|what about|that|it|doesn t|didn t|isn t)\b", norm))
+    if previous and continuation and (topic in {None, previous, "technical", "support", "roles"}):
+        topic = previous
+    if not topic and previous and len(norm.split()) <= 8:
+        topic = previous
+    if not topic or topic not in _FOLLOWUP_GUIDE:
+        # Don't hand off purely because an unrelated third message arrived.
+        unknown = sum(1 for x in users[-3:] if _support_topic(x) is None)
+        if ticket and unknown >= 3:
+            return "I want to get this right. I still can't identify the issue from the information available, so I'll request a human review. Your ticket stays open. [NEEDS_STAFF]"
+        return None
+    if topic != previous:
+        return None
+    # Count only contiguous same-topic/ambiguous turns, not the whole ticket.
+    attempts = 0
+    for value in reversed(users[:-1]):
+        old = _support_topic(value)
+        if old not in {None, topic, "support", "technical", "roles"}:
+            break
+        if value.strip():
+            attempts += 1
+    endings = _FOLLOWUP_GUIDE[topic]
+    if attempts >= 3 and ticket:
+        return endings[-1] + " I'll keep the ticket open and request human assistance. [NEEDS_STAFF]"
+    return endings[min(max(attempts - 1, 0), 1)]
+
+async def _ping_available_support(app, channel):
+    # One notification per escalation window, even if multiple messages arrive.
+    if not app.is_ticket_channel(channel.id) or app.connected_staff.get(channel.id):
+        return
+    now = _support_time.monotonic()
+    times = getattr(app, "_support_alert_times", {})
+    app._support_alert_times = times
+    if channel.id in times and now - times[channel.id] < 600:
+        return
+    # Prune expired entries so the map doesn't grow over the bot's lifetime.
+    for cid, stamp in list(times.items()):
+        if now - stamp >= 600:
+            times.pop(cid, None)
+    times[channel.id] = now
+    guild = channel.guild
+    busy = set(app.connected_staff.values())
+    eligible = []
+    for member in guild.members:
+        if member.bot or member.id in busy or member.status not in (discord.Status.online, discord.Status.idle):
+            continue
+        if member.id == app.get_user_id_from_channel(channel.id):
+            continue
+        if not app.is_support_staff(member):
+            continue
+        perms = channel.permissions_for(member)
+        if perms.view_channel and perms.send_messages:
+            eligible.append(member)
+    tick = app.server_emoji_text(guild, "document")
+    if not eligible:
+        try:
+            await channel.send(f"{tick} Human review requested. No eligible online or idle support agents are currently available; this ticket remains in the queue.", allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return
+    for i in range(0, len(eligible), 45):
+        if app.connected_staff.get(channel.id) or not app.is_ticket_channel(channel.id):
+            break
+        batch = eligible[i:i+45]
+        mentions = " ".join(member.mention for member in batch)
+        try:
+            await channel.send(
+                f"{tick} **Human assistance requested**\n{mentions}\nAn available support agent can claim this ticket with /connect.",
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=batch, replied_user=False))
+        except (discord.Forbidden, discord.HTTPException):
+            print("TICKET SUPPORT ALERT WARNING: unable to notify eligible staff.", flush=True)
+            break
+
+def setup_advanced_ticket_ops(app):
+    if getattr(app, "_advanced_ticket_ops_loaded", False):
+        return
+    app._advanced_ticket_ops_loaded = True
+    old_answer = app.call_groq
+    async def advanced_answer(messages, system=app.AI_SYSTEM_STAFF, max_tokens=1024):
+        if "preliminary quality score" not in system:
+            result = _guided_answer(app, messages, system)
+            if result is not None:
+                return result[:1800]
+        return await old_answer(messages, system=system, max_tokens=max_tokens)
+    app.call_groq = advanced_answer
+
+    # Preserve reactions elsewhere, but avoid duplicate/conflicting ticket ticks.
+    listeners = list(getattr(app.bot, "extra_events", {}).get("on_message", ()))
+    for listener in listeners:
+        if getattr(listener, "__name__", "") == "support_reactions":
+            app.bot.remove_listener(listener, "on_message")
+            async def non_ticket_reactions(message, original=listener):
+                if message.guild and app.is_ticket_channel(message.channel.id):
+                    return
+                await original(message)
+            app.bot.add_listener(non_ticket_reactions, "on_message")
+
+    async def react_ticket_message(message):
+        guild = app.bot.get_guild(app.GUILD_ID)
+        if not guild:
+            return
+        channel = None
+        content = message.content or ""
+        customer = False
+        if message.guild and message.guild.id == app.GUILD_ID and app.is_ticket_channel(message.channel.id):
+            channel = message.channel
+            if message.author.bot:
+                # A customer DM is mirrored in the staff ticket: acknowledge
+                # the mirror too, but never react to arbitrary bot messages.
+                if message.author.id != app.bot.user.id or not message.embeds:
+                    return
+                emb = message.embeds[0]
+                if emb.footer.text != "Ticket Opener Message":
+                    return
+                content = emb.description or ""
+                customer = True
+            else:
+                customer = message.author.id == app.get_user_id_from_channel(channel.id)
+        elif not message.guild and not message.author.bot and isinstance(message.channel, discord.DMChannel):
+            channel = guild.get_channel(app.tickets.get(message.author.id, 0))
+            customer = bool(channel)
+        if not channel:
+            return
+        # Green = received; red = unresolved/needs attention, not a warning or ban.
+        key = "cross" if _negative_status(content) else "tick"
+        try:
+            await message.add_reaction(app.server_emoji(guild, key))
+        except (discord.Forbidden, discord.HTTPException, TypeError):
+            try:
+                await message.add_reaction("❌" if key == "cross" else "✅")
+            except (discord.Forbidden, discord.HTTPException, TypeError):
+                pass
+        if customer and not app.connected_staff.get(channel.id) and (_explicit_handoff(content) or _urgent_review(content)):
+            # A manual human request works even if automated support is off.
+            if not app.ticket_ai_active.get(channel.id, False) or not app.ai_ticket_enabled:
+                await _ping_available_support(app, channel)
+    app.bot.add_listener(react_ticket_message, "on_message")
+
+    guild_obj = discord.Object(id=app.GUILD_ID)
+    for name in _RETIRED_FLIGHT_COMMANDS:
+        app.tree.remove_command(name, guild=guild_obj)
+        app.tree.remove_command(name)
+    # Historical assignment data stays intact. Prevent old invitation buttons
+    # from creating new assignments, and route staff to the website.
+    async def retired_assignment(*args, **kwargs):
+        return None, f"Flight assignments have moved to the Operations Hub: {OPS_HUB}"
+    app.make_assignment = retired_assignment
+    async def retired_reminder(*args, **kwargs):
+        return
+    app.assignment_reminder_monitor = retired_reminder
+    async def create_flight_with_hub(*args, **kwargs):
+        return await _create_flight_with_hub(app, *args, **kwargs)
+    app.create_flight_impl = create_flight_with_hub
+
+    import bot_quality
+    original_command_line = bot_quality._command_line
+    def updated_command_line(*names):
+        is_flight = any(name in _RETIRED_FLIGHT_COMMANDS or name == "shortcut assign" for name in names)
+        filtered = [name for name in names if name not in _RETIRED_FLIGHT_COMMANDS and name != "shortcut assign"]
+        line = original_command_line(*filtered)
+        return line + (f"\nStaff flight assignments: [Operations Hub]({OPS_HUB})" if is_flight else "")
+    bot_quality._command_line = updated_command_line
+
+    old_sync = app.sync_ryanair_slash_commands
+    async def sync_without_assignments():
+        for name in _RETIRED_FLIGHT_COMMANDS:
+            app.tree.remove_command(name, guild=guild_obj)
+            app.tree.remove_command(name)
+        # Remove any previously registered global copies as well.
+        for cmd in await app.tree.fetch_commands():
+            if cmd.name in _RETIRED_FLIGHT_COMMANDS:
+                try:
+                    await cmd.delete()
+                except discord.NotFound:
+                    pass
+        synced = await old_sync()
+        remote = await app.tree.fetch_commands(guild=guild_obj)
+        remain = _RETIRED_FLIGHT_COMMANDS & {command.name for command in remote}
+        print("OPS HUB COMMAND CHECK: " + ("remaining " + ", ".join(sorted(remain)) if remain else "all five legacy assignment commands removed; passenger flight commands retained."), flush=True)
+        return synced
+    app.sync_ryanair_slash_commands = sync_without_assignments
+    print("ADVANCED TICKET READY: custom status reactions, progressive troubleshooting, authorised staff alerts, website flight assignments.", flush=True)
+
+# Staff onboarding. Store only the non-secret account username, never a password.
+import os as _ops_os
+
+def setup_website_onboarding(app):
+    if getattr(app, "_website_onboarding_loaded", False):
+        return
+    app._website_onboarding_loaded = True
+    guild_obj = discord.Object(id=app.GUILD_ID)
+    path = "website-access.json"
+    guard = asyncio.Lock()
+
+    def load_records():
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+
+    def save_records(data):
+        tmp = path + ".tmp"
+        fd = _ops_os.open(tmp, _ops_os.O_WRONLY | _ops_os.O_CREAT | _ops_os.O_TRUNC, 0o600)
+        with _ops_os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False)
+        _ops_os.replace(tmp, path)
+
+    async def notify_new_staff(before, after):
+        if after.bot or after.guild.id != app.GUILD_ID:
+            return
+        if app.is_staff(before) or not app.is_staff(after):
+            return
+        embed = discord.Embed(
+            title=f"{app.server_emoji_text(after.guild, 'ryanair_yellow')} Welcome to the Ryanair staff team",
+            description=("Your staff role is now active.\n\n"
+                         "**Website access:** Open a **Staff Hub** support ticket and explain that you need access to the Operations Hub. Executive Access can review your request and record your website username.\n\n"
+                         f"[Open the Operations Hub]({OPS_HUB})\n"
+                         "Set or reset your own password through the website's secure account process. Never send a password in a ticket or Discord DM."),
+            color=app.RYANAIR_BLUE)
+        embed.set_footer(text="Ryanair Virtual • Staff onboarding")
+        try:
+            await after.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            print("WEBSITE ONBOARDING: new staff member could not receive DM.", flush=True)
+    app.bot.add_listener(notify_new_staff, "on_member_update")
+
+    original_open_ticket = app.open_ticket
+    async def open_ticket_with_access(user, category_name, opened_by_staff=None, reason=None):
+        had_ticket = user.id in app.tickets
+        result = await original_open_ticket(user, category_name, opened_by_staff, reason)
+        if had_ticket or category_name != "Staff Hub" or user.id not in app.tickets:
+            return result
+        if not _support_re.search(r"\b(website|login|log in|ops hub|operations hub|account access)\b", str(reason or ""), _support_re.I):
+            return result
+        guild = app.bot.get_guild(app.GUILD_ID)
+        channel = guild.get_channel(app.tickets[user.id]) if guild else None
+        if not channel:
+            return result
+        executive = discord.utils.get(guild.roles, name="Executive Access")
+        if executive and channel.permissions_for(executive).view_channel:
+            try:
+                await channel.send(
+                    f"{executive.mention} **Operations Hub access request.** An executive can verify the staff member's website account and record its username with /websitelogin. Never request passwords in Discord.",
+                    allowed_mentions=discord.AllowedMentions(roles=[executive], users=False, everyone=False, replied_user=False))
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        return result
+    app.open_ticket = open_ticket_with_access
+
+    @app_commands.command(name="websitelogin", description="Record a staff member's Operations Hub username (Executive Access; ticket only)")
+    @app_commands.describe(username="Website username only, NEVER a password or recovery code")
+    async def website_login(interaction: discord.Interaction, username: str):
+        guild = interaction.guild
+        channel = interaction.channel
+        if not guild or guild.id != app.GUILD_ID or not channel:
+            await interaction.response.send_message("Use this in a private staff support ticket.", ephemeral=True)
+            return
+        if interaction.user.id != guild.owner_id and not any(role.name == "Executive Access" for role in interaction.user.roles):
+            await interaction.response.send_message("Executive Access role required.", ephemeral=True)
+            return
+        if not app.is_ticket_channel(channel.id) or not (getattr(channel, "topic", "") or "").endswith("| Staff Hub"):
+            await interaction.response.send_message("Use this inside the staff member's Staff Hub ticket.", ephemeral=True)
+            return
+        uid = app.get_user_id_from_channel(channel.id)
+        member = guild.get_member(uid) if uid else None
+        if not member or not app.is_staff(member):
+            await interaction.response.send_message("This ticket must belong to a current staff member.", ephemeral=True)
+            return
+        username = username.strip()
+        if not _support_re.fullmatch(r"[A-Za-z0-9_.-]{2,40}", username):
+            await interaction.response.send_message("Enter only the website username (2–40 letters, numbers, dots, underscores or hyphens). Never enter a password.", ephemeral=True)
+            return
+        try:
+            async with guard:
+                records = load_records()
+                records[str(member.id)] = {"username": username, "recorded_at": app.now().isoformat()}
+                save_records(records)
+        except (OSError, ValueError, TypeError):
+            await interaction.response.send_message("I could not save the website username. No password or credential was stored.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"Website username recorded for this ticket opener. They can view it privately with /websiteaccess. This does not create or verify an account on the website.", ephemeral=True)
+        try:
+            await member.send(
+                f"**Operations Hub username recorded**\nYour username is `{username}`.\n{OPS_HUB}\nSet or recover your password privately on the website. You can check your recorded username again with /websiteaccess.",
+                allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    app.tree.add_command(website_login, guild=guild_obj, override=True)
+
+    async def access_response(interaction):
+        if not interaction.guild or interaction.guild.id != app.GUILD_ID or not app.is_staff(interaction.user):
+            await interaction.response.send_message("This is for current Ryanair staff members.", ephemeral=True)
+            return
+        try:
+            record = load_records().get(str(interaction.user.id))
+        except (OSError, ValueError, TypeError):
+            record = None
+        if not isinstance(record, dict):
+            record = None
+        if record:
+            name = record.get("username", "")
+            if not isinstance(name, str) or not _support_re.fullmatch(r"[A-Za-z0-9_.-]{2,40}", name):
+                record = None
+        if record:
+            description = f"**Your recorded username:** `{name}`\n\n[Open Operations Hub]({OPS_HUB})\nSet or recover your password privately through the website. The bot does not store passwords or verify your actual website login."
+        else:
+            description = f"No website username is recorded for you yet. Open a Staff Hub ticket and request Operations Hub access from Executive Access.\n\n[Open Operations Hub]({OPS_HUB})"
+        await interaction.response.send_message(embed=discord.Embed(title="Your private website access", description=description, color=app.RYANAIR_BLUE), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @app_commands.command(name="websiteaccess", description="Privately view your recorded Operations Hub username")
+    async def website_access(interaction: discord.Interaction):
+        await access_response(interaction)
+    @app_commands.command(name="websiteacess", description="View your Operations Hub username (alias)")
+    async def website_access_alias(interaction: discord.Interaction):
+        await access_response(interaction)
+    app.tree.add_command(website_access, guild=guild_obj, override=True)
+    app.tree.add_command(website_access_alias, guild=guild_obj, override=True)
+    print("WEBSITE STAFF ONBOARDING READY: private username records, executive ticket access, no password storage.", flush=True)
+
+
+# Preserve the shared flight creation behaviour, updating only the assignment destination.
+async def _create_flight_with_hub(app,
+
+    interaction: discord.Interaction,
+    audience: str,
+    flight_num: str,
+    origin: str,
+    destination: str,
+    airline: str,
+    departure_time: str,
+    report_time: str,
+    sign_out_time: str,
+    gate: str,
+    airport_link: str,
+    image_url: str,
+    attendance_emoji: str = "✈️",
+):
+    await interaction.response.defer(ephemeral=True)
+    if not app.is_senior(interaction.user):
+        await interaction.followup.send("Director+ only.", ephemeral=True)
+        return
+    if audience not in {"pax", "staff"}:
+        await interaction.followup.send("Please choose either PAX or STAFF.", ephemeral=True)
+        return
+    if not image_url.startswith(("http://", "https://")):
+        await interaction.followup.send("A valid `http://` or `https://` banner image URL is required.", ephemeral=True)
+        return
+    if not airport_link.startswith(("http://", "https://")):
+        await interaction.followup.send("A valid Roblox airport/server link is required.", ephemeral=True)
+        return
+
+    departure_dt = app.parse_future_uk_time(departure_time)
+    report_dt = app.parse_future_uk_time(report_time)
+    if not departure_dt:
+        await interaction.followup.send("I could not understand the departure time. Try `7:30 PM` or `19:30`.", ephemeral=True)
+        return
+
+    flight_id = str(app.uuid.uuid4())[:8].upper()
+    route = f"{origin} → {destination}"
+    flight = {
+        "flight_num": flight_num,
+        "origin": origin,
+        "destination_name": destination,
+        "destination": route,
+        "airline": airline,
+        "audience": audience,
+        "departure_time": departure_time,
+        "departure_time_utc": departure_dt.isoformat(),
+        "report_time": report_time,
+        "report_time_utc": report_dt.isoformat() if report_dt else None,
+        "sign_out_time": sign_out_time,
+        "gate": gate,
+        "airport_link": airport_link,
+        "image_url": image_url,
+        "attendance_emoji": attendance_emoji.strip() or "✈️",
+        "status": "scheduled",
+        "by": interaction.user.display_name,
+        "time": app.now().isoformat(),
+        "date": departure_dt.astimezone(app.UK_TZ).strftime("%Y-%m-%d"),
+    }
+
+    guild = interaction.guild
+    warnings_list = []
+    departures = None
+
+    # PAX flights are public: create a Discord event and departures announcement.
+    if audience == "pax":
+        image_bytes = await app.download_image_bytes(image_url)
+        try:
+            event = await guild.create_scheduled_event(
+                name=f"{flight_num} | {route}"[:100],
+                description=(
+                    f"Ryanair passenger flight {flight_num}\n"
+                    f"Route: {route}\n"
+                    f"Gate: {gate}\n"
+                    f"Open the airport: {airport_link}"
+                )[:1000],
+                start_time=departure_dt,
+                end_time=departure_dt + app.datetime.timedelta(minutes=app.FLIGHT_EVENT_DURATION_MINUTES),
+                entity_type=discord.EntityType.external,
+                privacy_level=discord.PrivacyLevel.guild_only,
+                location=f"Ryanair | {route}"[:100],
+                image=image_bytes,
+                reason=f"PAX flight created by {interaction.user}",
+            )
+            flight["scheduled_event_id"] = str(event.id)
+            flight["scheduled_event_url"] = event.url
+        except (discord.Forbidden, discord.HTTPException, TypeError, ValueError) as ex:
+            warnings_list.append(f"Discord event could not be created: {ex}")
+
+    app.active_flights[flight_id] = flight
+    app.flight_responses[flight_id] = {}
+    app.save_data()
+
+    if audience == "pax":
+        departures = app.get_departures_channel(guild)
+        if departures:
+            try:
+                message = await departures.send(
+                    embed=app.build_departures_embed(flight_id, flight),
+                    view=app.FlightLinkView(airport_link, flight.get("scheduled_event_url")),
+                )
+                try:
+                    await message.add_reaction(flight["attendance_emoji"])
+                except (discord.HTTPException, discord.NotFound):
+                    flight["attendance_emoji"] = "✈️"
+                    try:
+                        await message.add_reaction("✈️")
+                    except discord.HTTPException:
+                        pass
+                    warnings_list.append("The supplied reaction emoji was invalid, so ✈️ was used.")
+                flight["departures_channel_id"] = str(departures.id)
+                flight["departures_message_id"] = str(message.id)
+                app.active_flights[flight_id] = flight
+                app.save_data()
+            except (discord.Forbidden, discord.HTTPException) as ex:
+                warnings_list.append(f"Departures announcement failed: {ex}")
+        else:
+            warnings_list.append("The departures channel could not be found. Set DEPARTURES_CHANNEL_ID in Railway.")
+
+    # Send the owner a management copy containing the Flight ID.
+    if guild.owner:
+        try:
+            audience_label = "PAX — Passenger Flight" if audience == "pax" else "STAFF — Staff-Only Flight"
+            reaction_line = (
+                f"**Reaction:** {flight['attendance_emoji']}"
+                if audience == "pax"
+                else "**Public event:** No"
+            )
+            owner_embed = discord.Embed(
+                title=f"Flight Created — {flight_num}",
+                description=(
+                    f"**Flight ID:** `{flight_id}`\n"
+                    f"**Audience:** {audience_label}\n"
+                    f"**Route:** {route}\n"
+                    f"**Departure:** {departure_time} UK\n"
+                    f"**Gate:** {gate}\n"
+                    f"{reaction_line}\n\n"
+                    f"Staff assignments: {OPS_HUB}\n"
+                    "Use `/flightupdate` for check-in, server, boarding, delay, cancellation and landing updates."
+                ),
+                color=RYANAIR_BLUE,
+                timestamp=app.now(),
+            )
+            owner_embed.set_image(url=image_url)
+            await guild.owner.send(embed=owner_embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    if audience == "pax":
+        response = f"PAX flight **{flight_num}** created. Flight ID: `{flight_id}`."
+        if departures:
+            response += f" Event created and posted in {departures.mention}."
+    else:
+        response = (
+            f"STAFF flight **{flight_num}** created. Flight ID: `{flight_id}`.\n"
+            f"No public Discord event or departures post was created. Staff assignments: {OPS_HUB}"
+        )
+
+    if warnings_list:
+        response += "\n\nWarnings:\n" + "\n".join(f"• {warning}" for warning in warnings_list)
+    await interaction.followup.send(response, ephemeral=True)
