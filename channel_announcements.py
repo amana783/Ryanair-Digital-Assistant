@@ -303,17 +303,92 @@ def _banner_first(body, banner_url=None):
     return [header, body]
 
 
+def _panel_kind(channel_name, message):
+    """Identify only the known permanent panel types in their own channels."""
+    for embed in message.embeds:
+        title = (embed.title or "").strip().casefold()
+        body = (embed.description or "").casefold()
+        if channel_name == "rules" and title == "server rules":
+            return "rules"
+        if channel_name == "verify-help" and title == "struggling to access our server?":
+            return "verify"
+        if channel_name == "travel-assistant" and title == "travel assistant":
+            return "travel"
+        if channel_name == "ryanair-help" and title == "ryanair help":
+            if "got a question" in body or "request assistance" in body:
+                return "help-intro"
+            if "help centre" in body or "self-serve" in body:
+                return "help-centre"
+        if channel_name == "website" and title in {
+            "ryanair virtual website", "ryanair virtual • operations hub"
+        }:
+            return "website"
+    return None
+
+
+async def _owned_panel_history(app, channel, kind):
+    candidates = []
+    async for message in channel.history(limit=500):
+        if message.author.id == app.bot.user.id and _panel_kind(channel.name, message) == kind:
+            candidates.append(message)
+    return candidates
+
+
 async def _upsert_owned_panel(app, channel, index, embeds, view=None):
+    kind = {"rules": "rules", "verify-help": "verify", "travel-assistant": "travel",
+            "ryanair-help": ("help-intro", "help-centre")[index] if channel.name == "ryanair-help" else None}[channel.name]
     previous = list(_state(app, channel.guild).get(channel.name, []))
+    candidates = await _owned_panel_history(app, channel, kind)
+    tracked = None
     if len(previous) > index:
         try:
-            old = await channel.fetch_message(int(previous[index]))
-        except discord.NotFound:
-            old = None
-        if old is not None and old.author.id == app.bot.user.id:
-            await old.edit(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
-            return old
-    return await channel.send(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
+            tracked = await channel.fetch_message(int(previous[index]))
+        except (discord.NotFound, ValueError, TypeError):
+            pass
+        if tracked and (tracked.author.id != app.bot.user.id or _panel_kind(channel.name, tracked) != kind):
+            tracked = None
+    if tracked and all(m.id != tracked.id for m in candidates):
+        candidates.append(tracked)
+    keep = next((m for m in candidates if m.pinned), None) or tracked or (candidates[0] if candidates else None)
+    if keep is not None:
+        await keep.edit(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
+    else:
+        keep = await channel.send(embeds=embeds, view=view, allowed_mentions=discord.AllowedMentions.none())
+    removed = 0
+    for candidate in candidates:
+        if candidate.id != keep.id:
+            try:
+                await candidate.delete()
+                removed += 1
+            except discord.NotFound:
+                pass
+    print(f"PERMANENT PANEL {channel.name}/{kind}: kept {keep.id}, removed {removed} duplicate copies", flush=True)
+    return keep
+
+
+async def _dedup_website(app, guild):
+    channel = _channel(guild, "website")
+    if channel is None:
+        return
+    entry = app.branding_config.get(str(guild.id), {}).get("_website_panel_v2", {})
+    if entry.get("channel_id") != channel.id or not entry.get("message_id"):
+        return
+    try:
+        keep = await channel.fetch_message(int(entry["message_id"]))
+        if keep.author.id != app.bot.user.id or _panel_kind("website", keep) != "website":
+            return
+        candidates = await _owned_panel_history(app, channel, "website")
+        removed = 0
+        for candidate in candidates:
+            if candidate.id != keep.id:
+                try:
+                    await candidate.delete()
+                    removed += 1
+                except discord.NotFound:
+                    pass
+        print(f"PERMANENT PANEL website: kept {keep.id}, removed {removed} duplicate copies", flush=True)
+    except (discord.Forbidden, discord.HTTPException):
+        print("PERMANENT PANEL website: cleanup unavailable; check permissions", flush=True)
 
 
 async def _publish_rules(app, guild):
@@ -431,6 +506,7 @@ def setup(app):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         results = await publish_all(app, guild)
+        await _dedup_website(app, guild)
         lines = [
             f"{'✅' if ok else '❌'} {detail}"
             for ok, detail in results
@@ -532,14 +608,15 @@ def setup(app):
             if not guild:
                 return
             state = _state(app, guild)
-            if state.get("_banner_first_v2"):
+            if state.get("_panel_dedup_v3"):
                 return
             try:
                 results = await publish_all(app, guild)
+                await _dedup_website(app, guild)
                 ok = sum(1 for success, _ in results if success)
                 print(f"BRANDED PANEL REFRESH {ok}/{len(results)} updated", flush=True)
                 if results and ok == len(results):
-                    state["_banner_first_v2"] = True
+                    state["_panel_dedup_v3"] = True
                     app.save_data()
             except Exception as exc:
                 print(f"BRANDED PANEL REFRESH ERROR type={type(exc).__name__}", flush=True)
