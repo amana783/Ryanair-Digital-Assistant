@@ -480,4 +480,197 @@ def setup(app):
     import aideal_toggle
     aideal_toggle.setup(app)
 
+    setup_local_support(app)
+
     print("Ryanair server sync ready: non-destructive channel rank locks, ticket presets, setup, grammar and announcements.", flush=True)
+
+# Local support knowledge engine. No network requests, external model or secrets.
+import re as _support_re
+import difflib as _support_difflib
+
+_SUPPORT_TOPICS = {
+    "verification": (
+        "verify verification verified unverified access channel channels locked cannot see role member",
+        "Check the verification instructions in #verify-help first. Complete only the official server verification steps and refresh Discord if your channels remain hidden. Never share your password or verification codes. If it still fails, tell support which step failed.",
+        "Which step is failing: opening verification, completing it, or receiving access?"
+    ),
+    "flights": (
+        "flight flights fly flying departures departure schedule scheduled when boarding gate join passenger pax airport rsvp",
+        "For our Roblox flights, check #departures and the latest flight announcement for the airport link, departure time, gate and joining instructions. Follow the announcement's instructions and arrive before boarding closes. Times and availability depend on the individual event.",
+        "Are you trying to find the next departure, join a flight, or report an issue during boarding?"
+    ),
+    "recruitment": (
+        "apply application applications careers career recruit recruitment hiring job vacancy vacancies interview cabin crew pilot ground staff training",
+        "Check the #careers channel for open Roblox airline positions and application instructions. Only apply for roles currently advertised, and wait for recruitment staff to review your application. The assistant cannot approve applications or guarantee a response date.",
+        "Which role are you interested in, or have you already submitted an application?"
+    ),
+    "support": (
+        "ticket tickets support help contact issue customer service human agent staff member speak representative",
+        "Use the support panel in #support to open a ticket and explain the issue. Include relevant event details or screenshots if appropriate, but hide private information. A support team member can review matters that require a decision or access to your account.",
+        "What are you having trouble with?"
+    ),
+    "rules": (
+        "rule rules regulations conduct behaviour behavior chat moderation guideline guidelines",
+        "Please refer to the server's published rules and regulations for the exact policy. Treat other members respectfully and follow staff instructions during Roblox events. I can help locate the rules, but I can't invent or change them.",
+        "Which rule or situation would you like clarification on?"
+    ),
+    "technical": (
+        "lag lagging crash crashing disconnect disconnected error glitch bug broken loading stuck roblox game join failed",
+        "First check that Roblox and Discord are up to date. Try rejoining once, check your connection, and confirm the event link is still valid. If the issue continues, note the exact error, device type and what you were doing when it occurred.",
+        "What error or behaviour are you seeing, and are you on mobile or desktop?"
+    ),
+    "roles": (
+        "role roles rank permissions permission booster boost access staff promotion promoted missing",
+        "Channel access follows your current server roles. Some areas are deliberately limited to the relevant team or rank, and announcement channels may be read-only. For a missing role, contact the appropriate team rather than trying to bypass permissions.",
+        "Which role or channel is affected?"
+    ),
+    "appeal": (
+        "ban banned mute muted appeal timeout warning warned kick kicked punishment strike report harassment bullying",
+        "This needs a human staff review. Describe what happened, when it happened, and any relevant evidence in a support ticket. Do not post private information publicly. The assistant cannot reverse moderation actions or promise an outcome.",
+        ""
+    ),
+    "real_travel": (
+        "booking bookings refund baggage luggage passport compensation real airline real flight boarding pass reservation payment",
+        "This is a fan-made Roblox aviation community, not the real airline. For real-world bookings, baggage, refunds, or travel disruption, use the official Ryanair support service. We cannot access actual reservations or payments.",
+        ""
+    ),
+    "staff": (
+        "staff commands command slash bot announcement announce preset connect summary assignment assignments",
+        "Use the bot's command menu to see the actions available to your role. Support staff can use /connect to take over a ticket, /ticketpreset for approved replies, and /ticketsummary for the assistant conversation. Publishing announcements and flight assignments requires the appropriate rank.",
+        "Which command or staff workflow are you trying to use?"
+    ),
+    "boarding": (
+        "checkin check-in check in boarding gate boarding pass seat seatbelt terminal security",
+        "For a Roblox event, use the instructions in its departure announcement. Follow the virtual airport team's check-in and boarding directions, and ask staff if you cannot find your gate. This does not apply to real-world travel.",
+        "Are you at the virtual airport now, or preparing for a future event?"
+    ),
+    "points": (
+        "points activity attendance credit leaderboard reward rewards points missing",
+        "If your community or staff points appear incorrect, record the relevant Roblox event and approximate time. The appropriate staff team can check the record; the assistant cannot award or change points.",
+        "Which event or points record are you asking about?"
+    ),
+}
+
+def _support_words(value):
+    return _support_re.findall(r"[a-z0-9]+", value.casefold())
+
+def _support_topic(value):
+    normalized = " ".join(_support_words(value))
+    tokens = set(normalized.split())
+    if not tokens:
+        return None
+    # Strong intent overrides broad words such as help, staff, and flight.
+    for topic, pattern in (
+        ("real_travel", r"\b(refund|compensation|passport|baggage allowance|real (airline|flight)|booking reference|reservation|payment)\b"),
+        ("appeal", r"\b(appeal|banned|muted|punishment|harassment|bullying|report (a|an|someone|staff))\b"),
+        ("recruitment", r"\b(apply|application|recruitment|careers|vacancy|hiring)\b"),
+        ("verification", r"\b(verif\w*|unverified)\b"),
+        ("technical", r"\b(crash\w*|lag\w*|disconnect\w*|error|glitch|bug|stuck)\b"),
+        ("boarding", r"\b(check in|checkin|boarding|gate)\b"),
+        ("flights", r"\b(next flight|departures?|schedule|flight time|join (?:a |the )?flight)\b"),
+    ):
+        if _support_re.search(pattern, normalized):
+            return topic
+    ratings = []
+    for topic, (keywords, _, _) in _SUPPORT_TOPICS.items():
+        keys = set(keywords.split())
+        score = len(tokens & keys) * 2
+        for word in tokens - keys:
+            if len(word) >= 5 and any(len(key) >= 5 and _support_difflib.SequenceMatcher(None, word, key).ratio() >= .86 for key in keys):
+                score += 1
+        ratings.append((score, topic))
+    ratings.sort(reverse=True)
+    score, topic = ratings[0]
+    if score < 2 or (len(ratings) > 1 and score == ratings[1][0]):
+        return None
+    return topic
+
+def _support_safe_text(value, limit=350):
+    # Prevent accidental mentions, links to sensitive messages, and Markdown injections.
+    return " ".join(str(value or "").replace("@", "@\u200b").replace("`", "'").split())[:limit]
+
+def local_support_reply(messages, ticket=False):
+    users = [str(item.get("content", ""))[:3000] for item in messages[-20:] if item.get("role") == "user"]
+    question = users[-1].strip() if users else ""
+    normalized = " ".join(_support_words(question))
+    suffix = " [NEEDS_STAFF]" if ticket else ""
+    if normalized.startswith("briefly summarise this support conversation"):
+        entries = [x for x in users[:-1] if not x.startswith(("A customer named ", "Please introduce ", "Please re-introduce"))]
+        if not entries:
+            return "No customer issue has been recorded yet. Staff review is still required."
+        return "**Customer's initial message:** " + _support_safe_text(entries[0], 450) + "\n**Latest customer update:** " + _support_safe_text(entries[-1], 450) + "\n**Status:** Not automatically verified as resolved. Review the ticket transcript."
+    if normalized.startswith("a customer has been waiting over an hour"):
+        return "I'm sorry you've been waiting. Your support ticket is still open. A staff member needs to review it; please add any new information if you have it."
+    if normalized.startswith(("a customer named ", "please introduce yourself", "please re introduce yourself")):
+        return "Hello! I'm the Ryanair Virtual Digital Assistant. I can help with community flights, verification, careers, and technical support. What can I help you with today?"
+    if _support_re.search(r"\b(human|real person|staff member|speak to staff|talk to staff|escalate|not helpful|still not working|didn t work|doesn t work|not fixed)\b", normalized):
+        return "I understand. A human support team member should review this rather than repeating the same troubleshooting. Please leave any useful details here; you do not need to repeat information already in the ticket." + suffix if ticket else "A human support team member should review this. Open a ticket through #support and explain what you have already tried."
+    if normalized in {"hi", "hello", "hey", "hiya", "good morning", "good afternoon", "good evening"}:
+        return "Hello! How can I help with Ryanair Virtual today?"
+    if normalized in {"thanks", "thank you", "thankyou", "cheers", "ok thanks", "okay thanks", "it worked", "fixed", "sorted"}:
+        return "You're welcome! If you need anything else, just let me know."
+    if normalized in {"who are you", "what are you", "are you ai", "are you real", "what can you do"}:
+        return "I'm the automated Ryanair Virtual Digital Assistant. I use a local support knowledge base, not a human agent or a general-purpose language model. I can help with flights, tickets, careers, verification and common technical issues."
+    if _support_re.search(r"\b(password|token|api key|secret|credit card|verification code)\b", normalized):
+        return "Please don't share passwords, access keys or private codes here. If you need account help, use the relevant official account recovery process or ask a trusted staff member."
+    topic = _support_topic(question)
+    previous = next((t for entry in reversed(users[:-1]) if (t := _support_topic(entry))), None)
+    if topic is None and previous and _support_re.search(r"\b(it|that|still|where|how|yes|no|already|what about|when)\b", normalized):
+        topic = previous
+    if topic is None:
+        return ("I don't have a reliable answer to that yet. Could you tell me whether this is about a Roblox flight, verification, careers, a technical problem, or something else? If it needs a decision, our support staff can review it.")
+    _, answer, followup = _SUPPORT_TOPICS[topic]
+    if topic == previous and len(users) >= 2:
+        if ticket:
+            return "Thanks for clarifying. I have given the general guidance I can verify for this topic. A staff member should review your specific situation." + suffix
+        return "Thanks for clarifying. " + answer + " If the issue is unresolved, contact the support team with your specific details."
+    if topic == "appeal":
+        return answer + suffix
+    return answer + ("\n\n" + followup if followup else "")
+
+def setup_local_support(app):
+    if getattr(app, "_local_support_loaded", False):
+        return
+    app._local_support_loaded = True
+
+    async def local_answer(messages, system=app.AI_SYSTEM_STAFF, max_tokens=1024):
+        # The older application scoring path falls back to its own completeness rubric.
+        if "preliminary quality score" in system:
+            return "Local assistant does not score applications; human review required."
+        return local_support_reply(messages, ticket=system == app.TICKET_AI_SYSTEM)[:1800]
+
+    # Keep the legacy function name only as an internal compatibility hook.
+    app.call_groq = local_answer
+
+    async def owner_support(message):
+        if not app.ai_enabled:
+            await message.channel.send("The digital assistant is disabled.")
+            return
+        session = app.owner_ai_sessions.setdefault(message.author.id, [])
+        session.append({"role": "user", "content": message.content})
+        del session[:-16]
+        answer = await local_answer(session)
+        session.append({"role": "assistant", "content": answer})
+        await message.channel.send(answer, allowed_mentions=discord.AllowedMentions.none())
+    app.handle_owner_ai_dm = owner_support
+
+    guild_obj = discord.Object(id=app.GUILD_ID)
+    app.tree.remove_command("ai", guild=guild_obj)
+    @app_commands.command(name="ai", description="Start a private Ryanair support assistant session (Staff Level 2+)")
+    async def start_private_support(interaction: discord.Interaction):
+        if not app.is_staff(interaction.user):
+            await interaction.response.send_message("Staff level 2+ required.", ephemeral=True)
+            return
+        if not app.ai_enabled:
+            await interaction.response.send_message("The digital assistant is disabled.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await interaction.user.send("**Ryanair Virtual Digital Assistant**\nHello! Ask me about our community flights, careers, verification, tickets or staff workflows. Type `!endai` to end this session.", allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send("I couldn't send you a DM. Check your server DM settings, or use /aiask.", ephemeral=True)
+            return
+        app.ai_sessions[interaction.user.id] = []
+        await interaction.followup.send("Your private assistant session is ready. Check your DMs.", ephemeral=True)
+    app.tree.add_command(start_private_support, guild=guild_obj, override=True)
+    print("LOCAL SUPPORT READY: contextual knowledge, banner-free chat, staff escalation; no external AI required.", flush=True)
