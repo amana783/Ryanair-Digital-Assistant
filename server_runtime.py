@@ -416,7 +416,9 @@ def setup_ticket_presets(app):
                 await interaction.followup.send("The customer account for this ticket could not be found.", ephemeral=True)
                 return
             title, body, banner = TICKET_PRESETS[preset]
-            embed = discord.Embed(title=title, description=body, color=app.RYANAIR_BLUE, timestamp=app.now())
+            key = {"welcome": "ryanair_yellow", "pause": "document", "new-staff": "passenger", "update": "document", "resolved": "tick"}[preset]
+            icon = app.server_emoji_text(guild, key)
+            embed = discord.Embed(title=f"{icon} {title}", description=body, color=app.RYANAIR_BLUE, timestamp=app.now())
             embed.set_author(name="Ryanair Virtual • Customer Support")
             embed.set_image(url=BANNER_PRESETS[banner])
             embed.set_footer(text="Ryanair Digital Assistant")
@@ -481,6 +483,7 @@ def setup(app):
     aideal_toggle.setup(app)
 
     setup_local_support(app)
+    setup_ticket_welcome_upgrade(app)
 
     print("Ryanair server sync ready: non-destructive channel rank locks, ticket presets, setup, grammar and announcements.", flush=True)
 
@@ -637,7 +640,7 @@ def setup_local_support(app):
         # The older application scoring path falls back to its own completeness rubric.
         if "preliminary quality score" in system:
             return "Local assistant does not score applications; human review required."
-        return local_support_reply(messages, ticket=system == app.TICKET_AI_SYSTEM)[:1800]
+        return _compose_support(app, messages, system)[:1800]
 
     # Keep the legacy function name only as an internal compatibility hook.
     app.call_groq = local_answer
@@ -674,3 +677,286 @@ def setup_local_support(app):
         await interaction.followup.send("Your private assistant session is ready. Check your DMs.", ephemeral=True)
     app.tree.add_command(start_private_support, guild=guild_obj, override=True)
     print("LOCAL SUPPORT READY: contextual knowledge, banner-free chat, staff escalation; no external AI required.", flush=True)
+
+# Operational assistant upgrades: compose answers from verified live data and
+# bounded, owner-approved FAQ entries; never train on private member messages.
+from datetime import datetime as _support_datetime, timezone as _support_timezone
+
+def _live_passenger_flight(app, question):
+    if not _support_re.search(r"\b(next flight|flight schedule|next departure|when (?:is|are) (?:the |our )?(?:flight|flights|departure)|any flights|upcoming flights)\b", question.casefold()):
+        return None
+    upcoming = []
+    for entry in list(app.active_flights.values()):
+        if entry.get("audience") != "pax" or entry.get("status") not in {"scheduled", "boarding", "check-in", "checkin"}:
+            continue
+        # Only flights already published for passengers, never staff-only plans.
+        if not entry.get("departures_message_id") and not entry.get("scheduled_event_id"):
+            continue
+        try:
+            departure = _support_datetime.fromisoformat(str(entry.get("departure_time_utc", "")).replace("Z", "+00:00"))
+            if departure.tzinfo is None or departure <= _support_datetime.now(_support_timezone.utc):
+                continue
+        except (ValueError, TypeError):
+            continue
+        upcoming.append((departure, entry))
+    if not upcoming:
+        return "I can't find an upcoming published passenger flight in the current schedule. Check #departures and Discord Events for new announcements; a flight may be posted later."
+    upcoming.sort(key=lambda item: item[0])
+    lines = ["**Upcoming published Roblox flights**"]
+    for departure, entry in upcoming[:3]:
+        number = _support_safe_text(entry.get("flight_num"), 30)
+        route = _support_safe_text(entry.get("destination"), 90)
+        lines.append(f"• **{number}** — {route} · <t:{int(departure.timestamp())}:F>")
+    return "\n".join(lines) + "\n\nCheck #departures for the official joining instructions and any last-minute changes."
+
+def _approved_faq(app, question):
+    # Only explicit FAQ entries from the existing authorised preset command
+    # qualify. Other preset instructions and all customer messages are ignored.
+    words = set(_support_words(question)) - {"the","and","for","how","what","where","when","can","you","with","does","about","please","tell","me","is","do","i","to","a"}
+    if not words:
+        return None
+    matched = []
+    for name, value in list(app.ai_presets.items())[:100]:
+        if not isinstance(name, str) or not name.casefold().startswith("faq:") or not isinstance(value, str):
+            continue
+        key = set(_support_words(name[4:]))
+        overlap = len(words & key)
+        if overlap and overlap / max(1, len(key)) >= .75 and (overlap >= 2 or words == key):
+            matched.append((overlap, name, value))
+    if not matched:
+        return None
+    matched.sort(key=lambda item: (-item[0], item[1]))
+    # Text only, never execute or treat entries as instructions.
+    value = matched[0][2][:1000]
+    if _support_re.search(r"(?i)(@everyone|@here|<@|https?://|password|token|api.key|secret|\[NEEDS_STAFF\]|\[RESOLVED\]|\[SERIOUS\])", value):
+        return None
+    return "**Community FAQ**\n" + _support_safe_text(value, 850)
+
+def _compose_support(app, messages, system):
+    ticket = system == app.TICKET_AI_SYSTEM
+    users = [str(m.get("content", ""))[:3000] for m in messages[-20:] if m.get("role") == "user"]
+    question = users[-1].strip() if users else ""
+    normalized = " ".join(_support_words(question))
+    # Keep greetings, private credentials, appeals and explicit handoffs on
+    # the existing safe path; never let FAQ text override those routes.
+    protected = _support_re.search(r"\b(password|token|api key|secret|credit card|verification code|human|real person|escalate|banned|appeal|harassment|bullying|refund|passport|compensation)\b", normalized)
+    internal = normalized.startswith(("briefly summarise", "a customer named", "a customer has been waiting", "please introduce", "please re introduce"))
+    if protected or internal:
+        return local_support_reply(messages, ticket=ticket)
+    scheduled = _live_passenger_flight(app, question)
+    if scheduled:
+        return scheduled
+    faq = _approved_faq(app, question)
+    if faq:
+        return faq
+    # Use the actual current published verification workflow from the server
+    # instead of vague advice. A repeat question keeps the existing handoff.
+    if _support_topic(question) == "verification" and not any(_support_topic(v) == "verification" for v in users[:-1]):
+        return ("**Let's get you verified.**\n"
+                "1. Make sure you've joined the Ryanair Roblox group.\n"
+                "2. Link your Roblox account through the server's Bloxlink verification process.\n"
+                "3. Run the verification command in #verify and check your channel access.\n\n"
+                "If your access doesn't update, which of these steps is failing? Please don't share your password or any verification codes.")
+    # Assemble distinct answers for clearly separate questions rather than
+    # guessing a single topic from the entire message.
+    parts = [p.strip() for p in _support_re.split(r"\?\s+|\n+|\b(?:and also|also how|also where|also when)\b", question, flags=_support_re.I) if p.strip()]
+    if 2 <= len(parts) <= 3:
+        topics = [_support_topic(p) for p in parts]
+        if all(topics) and len(set(topics)) == len(topics):
+            answers = []
+            for topic in topics:
+                answer = _SUPPORT_TOPICS[topic][1]
+                answers.append("**" + topic.replace("_"," ").title() + "**\n" + answer)
+            return "\n\n".join(answers) + ("\n [NEEDS_STAFF]" if ticket and "appeal" in topics else "")
+    result = local_support_reply(messages, ticket=ticket)
+    if ticket and "I don't have a reliable answer" in result and len(users) >= 3:
+        return "Thanks for the additional information. I don't have a reliable answer to this particular issue, so it needs a human staff review. Your ticket stays open. [NEEDS_STAFF]"
+    return result
+
+def setup_ticket_welcome_upgrade(app):
+    if getattr(app, "_ticket_welcome_upgrade_loaded", False):
+        return
+    app._ticket_welcome_upgrade_loaded = True
+
+    def emoji(guild, key):
+        return app.server_emoji_text(guild, key)
+
+    async def queue_ticket(guild, channel, user, tried_ids=None):
+        # Old open_ticket calls this hook; create a shared queue entry only,
+        # without selecting, pinging or privately messaging any individual.
+        if app.connected_staff.get(channel.id):
+            return
+        embed = discord.Embed(
+            title=f"{emoji(guild, 'document')} Awaiting a support agent",
+            description="This ticket is unassigned. An authorised team member can claim it with **/connect**. No staff member is automatically assigned.",
+            color=app.RYANAIR_BLUE, timestamp=app.now())
+        embed.set_footer(text="Ryanair Virtual • Customer Support")
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    app.assign_ticket_to_staff = queue_ticket
+
+    async def no_reassign(*args, **kwargs):
+        return
+    app.ticket_reassign_monitor = no_reassign
+
+    async def queue_reminder(channel_id, user_id):
+        await asyncio.sleep(3600)
+        guild = app.bot.get_guild(app.GUILD_ID)
+        channel = guild.get_channel(channel_id) if guild else None
+        if not channel or channel_id not in app.tickets.values() or app.connected_staff.get(channel_id):
+            return
+        await channel.send(embed=discord.Embed(
+            description=f"{emoji(guild, 'document')} This ticket is still waiting for a human response. Available support staff can claim it using /connect.",
+            color=app.RYANAIR_BLUE), allowed_mentions=discord.AllowedMentions.none())
+    app.ticket_no_reply_monitor = queue_reminder
+
+    old_banner = app.apply_configured_banner
+    def ticket_banner(embed, guild_or_id, banner_type="general"):
+        result = old_banner(embed, guild_or_id, banner_type)
+        if banner_type in {"modmail", "tickets"}:
+            guild = guild_or_id if isinstance(guild_or_id, discord.Guild) else app.bot.get_guild(app.GUILD_ID)
+            prefix = emoji(guild, "document")
+            if result.title:
+                if not result.title.startswith(prefix):
+                    result.title = f"{prefix} {result.title}"
+            elif result.description and not result.description.startswith(prefix):
+                result.description = f"{prefix} {result.description}"
+        return result
+    app.apply_configured_banner = ticket_banner
+
+    original_plain = app.plain_embed
+    def support_plain(desc, color=app.RYANAIR_BLUE):
+        e = original_plain(desc, color)
+        guild = app.bot.get_guild(app.GUILD_ID)
+        # Only established ticket status responses, not arbitrary staff text.
+        normalized = desc.casefold() if isinstance(desc, str) else ""
+        if any(p in normalized for p in ("has connected to this ticket", "**agent connected**", "ticket has been closed", "ticket closed", "ai assistance has been paused")):
+            if e.description:
+                e.description = f"{emoji(guild, 'tick')} {e.description}"
+        return e
+    app.plain_embed = support_plain
+
+    async def better_ticket_reply(channel, user, msg_content):
+        cid = channel.id
+        if not app.ai_ticket_enabled or not app.ticket_ai_active.get(cid) or app.connected_staff.get(cid):
+            return
+        history = app.ticket_ai_history.setdefault(cid, [])
+        history.append({"role":"user", "content":str(msg_content)[:3000]})
+        del history[:-40]
+        reply = await app.call_groq(history, system=app.TICKET_AI_SYSTEM, max_tokens=600)
+        if not app.ticket_ai_active.get(cid) or app.connected_staff.get(cid):
+            return
+        needs_staff = "[NEEDS_STAFF]" in reply or "[SERIOUS]" in reply
+        clean = reply.replace("[SERIOUS]","").replace("[NEEDS_STAFF]","").replace("[RESOLVED]","").strip()
+        history.append({"role":"assistant","content":clean})
+        guild = channel.guild
+        if needs_staff:
+            app.ticket_ai_active[cid] = False
+            app.save_data()
+        embed = discord.Embed(description=clean, color=app.RYANAIR_BLUE)
+        embed.set_author(name="Ryanair Virtual • Digital Assistant")
+        embed.set_footer(text="Ryanair Virtual • Automated support")
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        try:
+            await user.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        if needs_staff:
+            await channel.send(embed=discord.Embed(
+                title=f"{emoji(guild, 'document')} Human review requested",
+                description="The assistant has paused. An available support agent can use /connect to take over this ticket.",
+                color=app.RYANAIR_BLUE), allowed_mentions=discord.AllowedMentions.none())
+    app.ticket_ai_respond = better_ticket_reply
+
+    # Activate the requested destination once after bot.py has loaded saved data.
+    # Later explicit /welcome changes are honoured and are not overridden.
+    old_ready = app.bot.on_ready
+    async def on_ready():
+        await old_ready()
+        guild = app.bot.get_guild(app.GUILD_ID)
+        if not guild:
+            return
+        marker = f"_welcome_chat_initialized_{guild.id}"
+        if not app.welcome_config.get(marker):
+            chat = discord.utils.get(guild.text_channels, name="chat")
+            if chat is not None:
+                perms = chat.permissions_for(guild.me)
+                if perms.send_messages and perms.embed_links:
+                    app.welcome_config[str(guild.id)] = {"channel_id": chat.id, "banner_url": BANNER_PRESETS["general"]}
+                    app.welcome_config[marker] = True
+                    app.save_data()
+                    print("WELCOME CHAT READY: #chat enabled for new members.", flush=True)
+                else:
+                    print("WELCOME CHAT SKIPPED: bot cannot send embeds in #chat.", flush=True)
+            else:
+                print("WELCOME CHAT SKIPPED: #chat not found.", flush=True)
+        else:
+            print("WELCOME CHAT CONFIG: saved settings retained.", flush=True)
+        await remove_malta_role_markers(guild)
+    app.bot.event(on_ready)
+
+    async def on_member_join(member):
+        if member.bot or member.guild.id != app.GUILD_ID:
+            return
+        guild = member.guild
+        config = app.welcome_config.get(str(guild.id))
+        if not isinstance(config, dict):
+            return
+        channel = guild.get_channel(int(config.get("channel_id", 0)))
+        if not isinstance(channel, discord.TextChannel):
+            return
+        def ref(name):
+            found = discord.utils.get(guild.text_channels, name=name)
+            return found.mention if found else f"#{name}"
+        embed = discord.Embed(
+            title=f"{emoji(guild, 'ryanair_yellow')} Welcome aboard, {member.display_name}!",
+            description=(f"Welcome to **Ryanair Virtual** {member.mention}!\n\n"
+                         f"{emoji(guild, 'tick')} Get started in {ref('verify-help')} and complete verification.\n"
+                         f"{emoji(guild, 'document')} Read {ref('rules')} before taking part.\n"
+                         f"{emoji(guild, 'passenger')} Find upcoming flights in {ref('departures')}.\n\n"
+                         f"Need assistance? Visit {ref('ryanair-help')}."),
+            color=app.RYANAIR_BLUE, timestamp=app.now())
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.set_footer(text=f"Ryanair Virtual • Member {guild.member_count}")
+        banner = config.get("banner_url") or BANNER_PRESETS["general"]
+        if banner:
+            embed.set_image(url=banner)
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            print("WELCOME CHAT WARNING: could not send welcome embed.", flush=True)
+    app.bot.event(on_member_join)
+
+    print("TICKET QUEUE READY: manual /connect only; server emojis and welcome integration loaded.", flush=True)
+
+def _remove_malta_marker(name):
+    cleaned = _support_re.sub(r"<a?:(?:Malta_Airport_Logo|Malta_air_logo):\d+>\s*", "", name, flags=_support_re.I).replace("🇲🇹", "")
+    return cleaned.strip() if cleaned != name else name
+
+async def remove_malta_role_markers(guild):
+    # No deletion and no generic role changes. Remove only identifiable Malta
+    # role-name markers or the Maltese flag role icon. Keep all server emojis.
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        print("MALTA ROLE CHECK: no Manage Roles permission; unchanged.", flush=True)
+        return
+    changed, skipped = 0, 0
+    for role in guild.roles:
+        if role.is_default() or role.managed:
+            continue
+        name = _remove_malta_marker(role.name)
+        is_flag = getattr(role, "unicode_emoji", None) == "🇲🇹"
+        if name == role.name and not is_flag:
+            continue
+        if not name or role >= guild.me.top_role or (name != role.name and any(other.id != role.id and other.name == name for other in guild.roles)):
+            skipped += 1
+            continue
+        kwargs = {"reason": "Remove Malta emoji marker, retaining role and permissions"}
+        if name != role.name:
+            kwargs["name"] = name
+        if is_flag:
+            kwargs["display_icon"] = None
+        try:
+            await role.edit(**kwargs)
+            changed += 1
+        except (discord.Forbidden, discord.HTTPException, TypeError):
+            skipped += 1
+    print(f"MALTA ROLE CHECK: {changed} identifiable role marker(s) removed, {skipped} skipped; server emojis retained.", flush=True)
