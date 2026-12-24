@@ -18,6 +18,7 @@ from discord import app_commands
 # Discord refreshes attachment CDN URLs passed in embed image fields.
 BANNER_PRESETS = {
     "general": "https://cdn.discordapp.com/attachments/1397863907506389027/1516489187443081327/image.png",
+    "announcements": "https://cdn.discordapp.com/attachments/1397863907506389027/1519781369113346160/image.png",
     "travel": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474518503494/image.png",
     "help": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780474871091210/image.png",
     "rules": "https://cdn.discordapp.com/attachments/1397863907506389027/1519780475269414912/image.png",
@@ -382,7 +383,7 @@ def setup(app):
     # Preserve explicitly configured banners; these are only the default values.
     for banner_type, preset in {
         "general": "general",
-        "announcements": "general",
+        "announcements": "announcements",
         "tickets": "support",
         "modmail": "help",
         "applications": "careers",
@@ -392,6 +393,17 @@ def setup(app):
     }.items():
         if not app.DEFAULT_BANNERS.get(banner_type):
             app.DEFAULT_BANNERS[banner_type] = BANNER_PRESETS[preset]
+
+    # The owner explicitly selected new announcement and welcome defaults.
+    for banner_type, preset in (("announcements", "announcements"), ("welcome", "ryanair")):
+        app.DEFAULT_BANNERS[banner_type] = BANNER_PRESETS[preset]
+    previous_banner_url = app.get_banner_url
+    def updated_banner_url(guild_or_id, banner_type="general"):
+        url = previous_banner_url(guild_or_id, banner_type)
+        if banner_type == "announcements" and (not url or url.split("?")[0] == BANNER_PRESETS["general"]):
+            return BANNER_PRESETS["announcements"]
+        return url
+    app.get_banner_url = updated_banner_url
 
     guild_obj = discord.Object(id=app.GUILD_ID)
     app.tree.remove_command("channel", guild=guild_obj)
@@ -442,6 +454,7 @@ def setup(app):
         image="Upload an alternative image (optional)",
     )
     @app_commands.choices(banner=[
+        app_commands.Choice(name="Announcements", value="announcements"),
         app_commands.Choice(name="General Ryanair", value="general"),
         app_commands.Choice(name="Travel Assistant", value="travel"),
         app_commands.Choice(name="Ryanair Help", value="help"),
@@ -495,7 +508,7 @@ def setup(app):
                 return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            kwargs = {"embeds": _banner_first(embed, BANNER_PRESETS[banner.value if banner else "general"]),
+            kwargs = {"embeds": _banner_first(embed, None if image else BANNER_PRESETS[banner.value] if banner else app.get_banner_url(interaction.guild, "announcements")),
                       "allowed_mentions": discord.AllowedMentions.none()}
             if image:
                 suffix = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}[image.content_type]
