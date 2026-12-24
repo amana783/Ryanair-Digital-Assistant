@@ -58,15 +58,15 @@ def _commands_embed():
     embed.add_field(
         name="🎵 Ryanair Music",
         value=(
-            "`!acceptmusicrules` — read and accept the Ryanair Music rules\n"
-            "`!music` — open your private music panel while you are in a voice channel\n"
+            "`!acceptmusicrules` — temporarily disabled\n"
+            "`!music` — temporarily disabled\n"
             "`!commands` — show this text-command list"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🛡️ Safety",
-        value="Requested songs are checked before playback; unverified tracks are rejected.",
+        name="Service status",
+        value="Ryanair Music is temporarily disabled.",
         inline=False,
     )
     embed.set_footer(text="Ryanair Digital Assistant")
@@ -120,58 +120,20 @@ def setup(bot, manager):
 
         await _delete_message(message)
 
-        if command == "!acceptmusicrules":
-            if manager.has_accepted(message.author.id):
-                await _send_dm_or_notice(
-                    message,
-                    content=(
-                        "✅ You have already accepted the Ryanair Music rules. "
-                        "Join a voice channel and use `!music` in the server."
-                    ),
-                )
-                return
-
-            await _send_dm_or_notice(
-                message,
-                embed=_ryanair_rules_embed(),
-                view=music_system.AcceptMusicRulesView(manager, message.author.id),
-            )
-            return
-
         if command == "!commands":
             await _send_dm_or_notice(message, embed=_commands_embed())
             return
 
-        # !music
-        if not manager.has_accepted(message.author.id):
-            await _send_dm_or_notice(
-                message,
-                content=(
-                    "❌ Ryanair Music is locked for your account. "
-                    "Run `!acceptmusicrules` in the server first."
-                ),
-            )
-            return
-
-        if not isinstance(message.author, discord.Member) or not message.author.voice or not message.author.voice.channel:
-            await _send_dm_or_notice(
-                message,
-                content="❌ Join a voice channel first, then run `!music` again.",
-            )
-            return
-
-        await _send_dm_or_notice(
-            message,
-            embed=_ryanair_panel_embed(message, manager),
-            view=music_system.MusicPanelView(
-                manager,
-                message.author.id,
-                message.guild.id,
-            ),
+        embed = discord.Embed(
+            title="🎵 Ryanair Music — Temporarily Disabled",
+            description="Music is temporarily unavailable while we improve the service. Other Ryanair Digital Assistant features remain available.",
+            color=RYANAIR_YELLOW,
         )
+        embed.set_footer(text="Ryanair Digital Assistant • Service status")
+        await _send_dm_or_notice(message, embed=embed)
 
     bot.add_listener(ryanair_music_message_listener, "on_message")
     print(
-        "Ryanair Music prefix bridge loaded: !acceptmusicrules, !music, !commands",
+        "Ryanair Music temporarily disabled: !music and !acceptmusicrules display service status",
         flush=True,
     )
