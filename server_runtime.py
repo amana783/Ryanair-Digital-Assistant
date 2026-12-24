@@ -486,6 +486,7 @@ def setup(app):
     setup_ticket_welcome_upgrade(app)
     setup_advanced_ticket_ops(app)
     setup_website_onboarding(app)
+    setup_community_panels(app)
 
     print("Ryanair server sync ready: non-destructive channel rank locks, ticket presets, setup, grammar and announcements.", flush=True)
 
@@ -1544,3 +1545,351 @@ async def _create_flight_with_hub(app,
     if warnings_list:
         response += "\n\nWarnings:\n" + "\n".join(f"• {warning}" for warning in warnings_list)
     await interaction.followup.send(response, ephemeral=True)
+
+# Operations Hub panel, reliable DM support intake, and low-activity updates.
+from datetime import timedelta as _community_timedelta
+
+def setup_community_panels(app):
+    if getattr(app, "_community_panels_loaded", False):
+        return
+    app._community_panels_loaded = True
+    import channel_announcements as announcements_module
+
+    def em(guild, name):
+        return app.server_emoji_text(guild, name)
+
+    class WebsitePanel(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+            self.add_item(discord.ui.Button(label="Open Operations Hub", style=discord.ButtonStyle.link, url=OPS_HUB))
+
+    panel_guard = asyncio.Lock()
+
+    async def publish_website(guild, channels=None):
+        channel = channels.get("website") if channels is not None else discord.utils.get(guild.text_channels, name="website")
+        if not isinstance(channel, discord.TextChannel):
+            return False, "#website was not found"
+        perms = channel.permissions_for(guild.me)
+        if not perms.send_messages or not perms.embed_links:
+            return False, "Cannot send embeds in #website"
+        async with panel_guard:
+            state = app.branding_config.setdefault(str(guild.id), {})
+            entry = state.get("_website_panel_v2", {})
+            message = None
+            if isinstance(entry, dict) and entry.get("channel_id") == channel.id:
+                try:
+                    message = await channel.fetch_message(int(entry["message_id"]))
+                    if message.author.id != app.bot.user.id:
+                        message = None
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, KeyError, ValueError, TypeError):
+                    message = None
+            if message is None and perms.read_message_history:
+                # Adopt only the old bot-authored website placeholder/known
+                # panel. Never delete or edit other members' messages.
+                try:
+                    async for candidate in channel.history(limit=30):
+                        if candidate.author.id == app.bot.user.id and any(e.title in {
+                            "Ryanair Virtual website", "Ryanair Virtual • Operations Hub"
+                        } for e in candidate.embeds):
+                            message = candidate
+                            break
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            embed = discord.Embed(
+                title="Ryanair Virtual • Operations Hub",
+                description=(f"Welcome to our virtual airline's online operations hub.\n\n"
+                             f"{em(guild, 'ryanair_yellow')} **[Visit the website]({OPS_HUB})**\n\n"
+                             f"{em(guild, 'document')} **Staff access**\n"
+                             "Flight assignments and staff rosters are managed through the Operations Hub. "
+                             "Existing staff can use /websiteaccess to privately check their recorded username.\n\n"
+                             f"{em(guild, 'tick')} **Getting started**\n"
+                             "New staff should open a Staff Hub ticket and request website access from Executive Access. "
+                             "Set or recover your password privately through the website; never post it in Discord.\n\n"
+                             f"{em(guild, 'passenger')} **Need help?**\n"
+                             "Send a direct message to the Digital Assistant and choose **Yes** to start a support request."),
+                color=app.RYANAIR_BLUE)
+            embed.set_image(url=BANNER_PRESETS["general"])
+            embed.set_footer(text="Ryanair Virtual • Digital Operations")
+            try:
+                if message is not None:
+                    await message.edit(embed=embed, view=WebsitePanel(), allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    message = await channel.send(embed=embed, view=WebsitePanel(), allowed_mentions=discord.AllowedMentions.none())
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                return False, f"#website update failed: {type(exc).__name__}"
+            state["_website_panel_v2"] = {"channel_id": channel.id, "message_id": message.id}
+            app.save_data()
+            return True, f"#website Operations Hub panel updated (message {message.id})"
+
+    previous_publish = announcements_module.publish_all
+    async def publish_with_website(current_app, guild, *, channels=None):
+        results = await previous_publish(current_app, guild, channels=channels)
+        results.append(await publish_website(guild, channels))
+        return results
+    announcements_module.publish_all = publish_with_website
+
+    group = app.tree.get_command("channel", guild=discord.Object(id=app.GUILD_ID))
+    if isinstance(group, app_commands.Group):
+        @group.command(name="website", description="Refresh the Operations Hub panel in #website (owner only)")
+        async def refresh_website(interaction: discord.Interaction):
+            if not interaction.guild or interaction.guild.id != app.GUILD_ID or not app.is_server_owner(interaction.user):
+                await interaction.response.send_message("Only the server owner can refresh the website panel.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            ok, detail = await publish_website(interaction.guild)
+            await interaction.followup.send(f"{em(interaction.guild, 'tick' if ok else 'cross')} {detail}", ephemeral=True)
+
+    # Support prompts are bound to the person who started the conversation.
+    # Pending requests expire so a forgotten prompt never blocks future DMs.
+    pending_deadlines = {}
+    def clear_pending(user, token):
+        if app.pending_confirm.get(user.id) is token:
+            app.pending_confirm.pop(user.id, None)
+        if user.id not in app.pending_confirm:
+            pending_deadlines.pop(user.id, None)
+
+    def access_for(user):
+        guild = app.bot.get_guild(app.GUILD_ID)
+        member = guild.get_member(user.id) if guild else None
+        return guild, bool(member and app.is_priority_member(member)), bool(member and app.is_staff(member))
+
+    async def create_from_intake(interaction, user, category, token, reason=None):
+        if user.id in app.tickets:
+            clear_pending(user, token)
+            await interaction.followup.send("You already have an open ticket. Continue chatting here.", ephemeral=True)
+            return
+        try:
+            await app.open_ticket(user, category, reason=reason)
+        except (discord.Forbidden, discord.HTTPException):
+            clear_pending(user, token)
+            await interaction.followup.send("I couldn't open a ticket right now. Please try again or contact the support team.", ephemeral=True)
+            return
+        clear_pending(user, token)
+        if user.id not in app.tickets:
+            await interaction.followup.send("The ticket could not be opened. Please check your server access or contact support.", ephemeral=True)
+
+    class IntakeReason(discord.ui.Modal, title="Tell us how we can help"):
+        reason = discord.ui.TextInput(label="What do you need help with?", style=discord.TextStyle.paragraph,
+                                      placeholder="Describe your issue. Do not include passwords or codes.", max_length=500, min_length=5)
+        def __init__(self, user, category, token):
+            super().__init__(timeout=300)
+            self.user, self.category, self.token = user, category, token
+        async def on_timeout(self):
+            clear_pending(self.user, self.token)
+        async def on_submit(self, interaction):
+            if interaction.user.id != self.user.id or app.pending_confirm.get(self.user.id) is not self.token:
+                await interaction.response.send_message("This request has expired. Send a new DM to start again.", ephemeral=True)
+                return
+            value = str(self.reason).strip()
+            await interaction.response.defer()
+            await create_from_intake(interaction, self.user, self.category, self.token, value)
+
+    class IntakeCategory(discord.ui.Select):
+        def __init__(self, user, guild, priority, staff, token):
+            categories = app.STANDARD_CATEGORIES + (app.PRIORITY_CATEGORIES if priority else []) + (app.STAFF_CATEGORIES if staff else [])
+            marks = {"Server Help":"document", "General Assistance":"ryanair_yellow", "Bans & Blacklists":"cross",
+                     "Career Enquiries":"document", "Flight Assistance":"737_800", "Priority Support":"tick",
+                     "Partnership Enquiry":"passenger", "Staff Hub":"ryanair_white"}
+            options = [discord.SelectOption(label=label, description=detail, emoji=app.server_emoji(guild, marks.get(label, "document"))) for label, detail in categories]
+            super().__init__(placeholder="Choose a support department", options=options)
+            self.user, self.token = user, token
+        async def callback(self, interaction):
+            if interaction.user.id != self.user.id or app.pending_confirm.get(self.user.id) is not self.token:
+                await interaction.response.send_message("This support menu is not yours or has expired.", ephemeral=True)
+                return
+            if self.user.id in app.tickets:
+                clear_pending(self.user, self.token)
+                await interaction.response.send_message("You already have an open ticket.", ephemeral=True)
+                return
+            category = self.values[0]
+            if category in app.REASON_REQUIRED:
+                pending_deadlines[self.user.id] = _support_time.monotonic() + 300
+                await interaction.response.send_modal(IntakeReason(self.user, category, self.token))
+                return
+            self.disabled = True
+            await interaction.response.edit_message(view=self.view)
+            self.view.stop()
+            await create_from_intake(interaction, self.user, category, self.token)
+
+    class IntakeCategoryView(discord.ui.View):
+        def __init__(self, user, guild, priority, staff, token):
+            super().__init__(timeout=300)
+            self.user, self.token = user, token
+            self.add_item(IntakeCategory(user, guild, priority, staff, token))
+        async def on_timeout(self):
+            clear_pending(self.user, self.token)
+
+    class SupportConfirmView(discord.ui.View):
+        def __init__(self, user):
+            super().__init__(timeout=300)
+            self.user, self.token = user, object()
+            app.pending_confirm[user.id] = self.token
+            pending_deadlines[user.id] = _support_time.monotonic() + 300
+            guild = app.bot.get_guild(app.GUILD_ID)
+            self.yes_btn.emoji = app.server_emoji(guild, "tick")
+            self.no_btn.emoji = app.server_emoji(guild, "cross")
+        async def on_timeout(self):
+            clear_pending(self.user, self.token)
+        @discord.ui.button(label="Yes, I need help", style=discord.ButtonStyle.success)
+        async def yes_btn(self, interaction, button):
+            if interaction.user.id != self.user.id or app.pending_confirm.get(self.user.id) is not self.token:
+                await interaction.response.send_message("That request has expired. Send a new DM to start again.", ephemeral=True)
+                return
+            if self.user.id in app.tickets:
+                clear_pending(self.user, self.token)
+                await interaction.response.send_message("You already have a ticket open. Keep chatting here.", ephemeral=True)
+                return
+            guild, priority, staff = access_for(self.user)
+            if not guild or not guild.get_member(self.user.id):
+                clear_pending(self.user, self.token)
+                await interaction.response.send_message("Join the Ryanair Virtual Discord server before requesting community support.", ephemeral=True)
+                return
+            for child in self.children:
+                child.disabled = True
+            await interaction.response.edit_message(view=self)
+            self.stop()
+            pending_deadlines[self.user.id] = _support_time.monotonic() + 300
+            embed = discord.Embed(title=f"{em(guild, 'document')} Choose your support department",
+                description="Select the category that best matches your question. A member of the relevant team will be able to assist.\n\nFor website access, staff should choose **Staff Hub** and request Operations Hub access.",
+                color=app.RYANAIR_BLUE)
+            embed.set_footer(text="Ryanair Virtual • Customer Support")
+            try:
+                await self.user.send(embed=embed, view=IntakeCategoryView(self.user, guild, priority, staff, self.token),
+                                     allowed_mentions=discord.AllowedMentions.none())
+            except (discord.Forbidden, discord.HTTPException):
+                clear_pending(self.user, self.token)
+        @discord.ui.button(label="No, thank you", style=discord.ButtonStyle.danger)
+        async def no_btn(self, interaction, button):
+            if interaction.user.id != self.user.id or app.pending_confirm.get(self.user.id) is not self.token:
+                await interaction.response.send_message("This support request has expired.", ephemeral=True)
+                return
+            clear_pending(self.user, self.token)
+            for child in self.children:
+                child.disabled = True
+            await interaction.response.edit_message(view=self)
+            self.stop()
+            await interaction.followup.send("No problem. If you need help another time, send a new DM.", ephemeral=True)
+
+    app.ConfirmView = SupportConfirmView
+    old_message = app.bot.on_message
+    async def on_message(message):
+        if message.author.bot or not isinstance(message.channel, discord.DMChannel):
+            await old_message(message)
+            return
+        uid = message.author.id
+        if uid in app.tickets or uid in app.ai_sessions:
+            await old_message(message)
+            return
+        if (message.content or "").startswith("!"):
+            await app.bot.process_commands(message)
+            return
+        if uid in app.pending_confirm:
+            if pending_deadlines.get(uid, 0) > _support_time.monotonic():
+                return
+            app.pending_confirm.pop(uid, None)
+            pending_deadlines.pop(uid, None)
+        guild = app.bot.get_guild(app.GUILD_ID)
+        if not guild or not guild.get_member(uid):
+            return
+        embed = discord.Embed(title=f"{em(guild, 'ryanair_yellow')} Ryanair Digital Assistant",
+            description="Hello! Welcome to Ryanair Virtual Customer Support.\n\n**Are you looking for assistance?**\nChoose yes to start a support request, or no if you don't need help right now.",
+            color=app.RYANAIR_BLUE)
+        embed.set_image(url=BANNER_PRESETS["help"])
+        embed.set_footer(text="Ryanair Virtual • Customer Support")
+        view = SupportConfirmView(message.author)
+        try:
+            await message.channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            clear_pending(message.author, view.token)
+    app.bot.event(on_message)
+
+    # Public engagement only: never read ticket logs, staff chats or DMs.
+    FOUR_DAYS = 4 * 86400
+    SEVEN_DAYS = 7 * 86400
+    quotes = (
+        "Every great journey begins with the courage to take the first step.",
+        "A strong team makes even the longest route feel achievable.",
+        "Progress is built one small, reliable improvement at a time.",
+        "Good preparation makes the journey smoother for everyone.",
+        "Great communities grow when people make room for one another.",
+        "An unexpected delay is a chance to learn and prepare for the next departure.",
+        "The little things we do well become the big things people remember.",
+        "A welcoming team turns a flight into a shared experience.",
+        "Stay curious, stay kind, and keep improving.",
+        "Success starts with showing up and supporting the people around you.",
+        "Good communication is the first step toward a smooth operation.",
+        "Enjoy the journey, not just the destination.",
+    )
+
+    async def community_updates():
+        await app.bot.wait_until_ready()
+        while not app.bot.is_closed():
+            try:
+                guild = app.bot.get_guild(app.GUILD_ID)
+                if guild:
+                    state = app.branding_config.setdefault(str(guild.id), {}).setdefault("_community_engagement_v1", {})
+                    now = int(_support_time.time())
+                    if "next_activity" not in state or "next_quote" not in state:
+                        state.setdefault("next_activity", now + FOUR_DAYS)
+                        state.setdefault("next_quote", now + FOUR_DAYS)
+                        app.save_data()
+                    channel = discord.utils.get(guild.text_channels, name="announcements")
+                    chat = discord.utils.get(guild.text_channels, name="chat")
+                    due_activity = now >= int(state.get("next_activity", now + FOUR_DAYS))
+                    due_quote = now >= int(state.get("next_quote", now + FOUR_DAYS))
+                    if channel and channel.permissions_for(guild.me).send_messages and channel.permissions_for(guild.me).embed_links:
+                        low = False
+                        if due_activity:
+                            # Persist before sending so a restart cannot duplicate a mass mention.
+                            state["next_activity"] = now + FOUR_DAYS
+                            app.save_data()
+                            if chat and chat.permissions_for(guild.me).read_message_history and chat.permissions_for(guild.me).view_channel:
+                                count, authors = 0, set()
+                                try:
+                                    cutoff = app.now() - _community_timedelta(days=4)
+                                    async for message in chat.history(limit=100, after=cutoff):
+                                        if not message.author.bot:
+                                            count += 1
+                                            authors.add(message.author.id)
+                                            if count >= 8 or len(authors) >= 3:
+                                                break
+                                    low = count < 8 and len(authors) < 3
+                                except (discord.Forbidden, discord.HTTPException):
+                                    low = False
+                            else:
+                                print("COMMUNITY ACTIVITY: #chat not readable; no ping.", flush=True)
+                        if low or due_quote:
+                            embed = discord.Embed(title=f"{em(guild, 'ryanair_yellow')} " + ("Community activity check" if low else "Quote of the week"),
+                                color=app.RYANAIR_BLUE)
+                            if low:
+                                embed.description = ("It's been quiet in the community recently! Drop into #chat, share an aviation update, or tell us what Roblox flight or event you'd like to see next. Everyone is welcome to join in whenever they have time.")
+                            if due_quote:
+                                index = int(state.get("quote_index", 0)) % len(quotes)
+                                embed.add_field(name="Quote of the week", value=quotes[index], inline=False)
+                                state["quote_index"] = index + 1
+                                state["next_quote"] = now + SEVEN_DAYS
+                                app.save_data()
+                            embed.set_footer(text="Ryanair Virtual • Community")
+                            embed.set_image(url=BANNER_PRESETS["general"])
+                            ping = low and channel.permissions_for(guild.me).mention_everyone
+                            await channel.send(content="@everyone" if ping else None, embed=embed,
+                                allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False, replied_user=False))
+                            print(f"COMMUNITY UPDATE: low_activity={low}, everyone_ping={ping}, weekly_quote={due_quote}", flush=True)
+            except (discord.Forbidden, discord.HTTPException, ValueError, TypeError, OSError) as exc:
+                print(f"COMMUNITY UPDATE WARNING: {type(exc).__name__}", flush=True)
+            await asyncio.sleep(3600)
+
+    old_ready = app.bot.on_ready
+    async def on_ready():
+        await old_ready()
+        guild = app.bot.get_guild(app.GUILD_ID)
+        if guild:
+            ok, detail = await publish_website(guild)
+            print(f"WEBSITE PANEL {'READY' if ok else 'SKIPPED'}: {detail}", flush=True)
+        task = getattr(app, "_community_updates_task", None)
+        if task is None or task.done():
+            app._community_updates_task = asyncio.create_task(community_updates())
+        print("COMMUNITY UPDATES READY: low-activity check every four days, weekly quote, no restart ping.", flush=True)
+    app.bot.event(on_ready)
+
+    print("COMMUNITY PANELS READY: Operations Hub, DM support yes/no and retryable category menus.", flush=True)
