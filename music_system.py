@@ -5,13 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote, urlparse
+import os
 
-import aiohttp
 import discord
 from discord.ext import commands
 import imageio_ffmpeg
-import yt_dlp
 
 
 RYANAIR_BLUE = 0x073590
@@ -21,19 +19,42 @@ MAX_QUEUE_SIZE = 25
 SEARCH_RESULTS = 5
 
 MUSIC_RULES = (
-    "1. You must be connected to a voice channel to use the music player.\n"
-    "2. Only clean, family-friendly music is allowed.\n"
-    "3. Explicit profanity, sexual content, hate/slurs, graphic violence, or drug-focused content is not allowed.\n"
-    "4. Every requested song must pass the automated AI safety check before it can enter the queue.\n"
-    "5. Songs that cannot be verified are blocked rather than played.\n"
-    "6. Do not spam requests, deliberately bypass the safety system, or disrupt the voice channel."
+    "1. Join a voice channel before using the music player.\n"
+    "2. Only family-friendly audio reviewed and approved by the server owner is allowed.\n"
+    "3. Only files from the authorized local music library may be played.\n"
+    "4. Do not spam or disrupt the voice channel."
 )
+MUSIC_DIR = Path(os.getenv("MUSIC_LIBRARY_DIR", "music_library"))
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".opus", ".aac"}
 
-BLOCKED_METADATA_TERMS = {"explicit", "uncensored", "nsfw", "18+"}
-YOUTUBE_HOSTS = {
-    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
-    "youtu.be", "www.youtu.be",
-}
+def _approved_tracks():
+    # Owner-managed local manifest, never a URL or user-supplied file path.
+    root = MUSIC_DIR.resolve()
+    try:
+        entries = json.loads((root / "approved.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    results = []
+    if not isinstance(entries, list):
+        return results
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("authorized") is not True or entry.get("family_friendly") is not True:
+            continue
+        name = entry.get("file")
+        if not isinstance(name, str) or Path(name).name != name or Path(name).suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        candidate = root / name
+        try:
+            if candidate.is_symlink() or not candidate.is_file() or candidate.resolve().parent != root:
+                continue
+            duration = int(entry.get("duration", 0))
+        except (OSError, TypeError, ValueError):
+            continue
+        if not 0 < duration <= MAX_TRACK_SECONDS:
+            continue
+        results.append({"file": name, "path": str(candidate.resolve()), "title": str(entry.get("title") or candidate.stem)[:100],
+            "artist": str(entry.get("artist") or "Approved library")[:80], "duration": duration})
+    return results
 
 
 def _load_acceptance() -> dict[str, str]:
@@ -67,14 +88,6 @@ def _clean_title(value: str) -> str:
         " ", value, flags=re.I,
     )
     return re.sub(r"\s+", " ", value).strip(" -–—|")[:200]
-
-
-def _is_youtube_url(value: str) -> bool:
-    try:
-        parsed = urlparse(value.strip())
-        return parsed.scheme in {"http", "https"} and parsed.hostname in YOUTUBE_HOSTS
-    except Exception:
-        return False
 
 
 @dataclass
@@ -121,251 +134,74 @@ class MusicManager:
 
     async def ensure_voice(self, guild: discord.Guild, user: discord.Member):
         if not user.voice or not user.voice.channel:
-            return None, "You must be connected to a voice channel first."
-
+            return None, "Join a voice channel first."
         target = user.voice.channel
-        voice = guild.voice_client
-        try:
-            if voice and voice.is_connected():
-                if voice.channel.id != target.id:
-                    if voice.is_playing() or voice.is_paused():
-                        return None, f"Music is already active in **{voice.channel.name}**."
-                    await voice.move_to(target)
-            else:
-                voice = await target.connect(self_deaf=True)
-        except discord.ClientException as exc:
-            return None, f"I could not connect to the voice channel: {exc}"
-        except discord.Forbidden:
-            return None, "I do not have permission to connect/speak in that voice channel."
-        except Exception as exc:
-            return None, f"Voice connection failed: {type(exc).__name__}."
-        return voice, None
+        if not isinstance(target, discord.VoiceChannel):
+            return None, "Join a regular voice channel, not a stage."
+        async with self._lock(guild.id):
+            voice = guild.voice_client
+            try:
+                perms = target.permissions_for(guild.me)
+                if not perms.connect or not perms.speak:
+                    return None, "I need Connect and Speak permissions in that voice channel."
+                if voice and voice.is_connected():
+                    if voice.channel.id != target.id:
+                        if voice.is_playing() or voice.is_paused():
+                            return None, f"Music is already active in {voice.channel.name}."
+                        await voice.move_to(target)
+                else:
+                    if voice:
+                        await voice.disconnect(force=True)
+                    voice = await target.connect(self_deaf=True, timeout=20, reconnect=True)
+                print(f"MUSIC VOICE CONNECTED guild={guild.id}", flush=True)
+                return voice, None
+            except Exception as exc:
+                detail = str(exc).lower()
+                reason = "Voice connection failed. Please try again."
+                if "davey" in detail or "pynacl" in detail:
+                    reason = "The host is missing a Discord voice dependency."
+                elif isinstance(exc, discord.Forbidden):
+                    reason = "I do not have permission to join this channel."
+                elif isinstance(exc, asyncio.TimeoutError):
+                    reason = "Discord voice connection timed out."
+                print(f"MUSIC VOICE ERROR type={type(exc).__name__} dependency={'davey' if 'davey' in detail else 'pynacl' if 'pynacl' in detail else 'unknown'}", flush=True)
+                return None, reason
 
     async def search(self, query: str) -> list[SearchItem]:
-        query = query.strip()
-        if not query:
+        q = query.strip().casefold()
+        if not q or "://" in q:
             return []
-        if query.startswith(("http://", "https://")) and not _is_youtube_url(query):
-            raise ValueError("Only YouTube links are accepted. You can also type a song name.")
-
-        target = query if _is_youtube_url(query) else f"ytsearch{SEARCH_RESULTS}:{query}"
-        opts = {
-            "quiet": True, "no_warnings": True, "noplaylist": True,
-            "skip_download": True, "extract_flat": "in_playlist",
-            "default_search": "ytsearch", "socket_timeout": 15,
-        }
-
-        def _extract():
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(target, download=False)
-
-        info = await asyncio.to_thread(_extract)
-        entries = info.get("entries") if isinstance(info, dict) else None
-        if entries is None:
-            entries = [info]
-
-        results = []
-        for entry in entries or []:
-            if not isinstance(entry, dict):
-                continue
-            duration = entry.get("duration")
-            if duration and duration > MAX_TRACK_SECONDS:
-                continue
-            if entry.get("is_live") or entry.get("live_status") == "is_live":
-                continue
-            video_id = entry.get("id")
-            url = entry.get("webpage_url") or entry.get("url")
-            if url and not str(url).startswith("http") and video_id:
-                url = f"https://www.youtube.com/watch?v={video_id}"
-            elif not url and video_id:
-                url = f"https://www.youtube.com/watch?v={video_id}"
-            if not url:
-                continue
-            results.append(SearchItem(
-                title=str(entry.get("title") or "Unknown track")[:200],
-                webpage_url=str(url),
-                duration=int(duration) if duration else None,
-                uploader=str(entry.get("uploader") or entry.get("channel") or "Unknown artist")[:100],
-            ))
-            if len(results) >= SEARCH_RESULTS:
-                break
-        return results
-
-    async def _full_info(self, url: str) -> dict[str, Any]:
-        opts = {
-            "quiet": True, "no_warnings": True, "noplaylist": True,
-            "skip_download": True, "format": "bestaudio/best", "socket_timeout": 20,
-        }
-
-        def _extract():
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(url, download=False)
-
-        info = await asyncio.to_thread(_extract)
-        if not isinstance(info, dict):
-            raise RuntimeError("Could not read the selected track.")
-        duration = info.get("duration")
-        if duration and int(duration) > MAX_TRACK_SECONDS:
-            raise ValueError("Tracks longer than 15 minutes are not allowed.")
-        if info.get("is_live") or info.get("live_status") == "is_live":
-            raise ValueError("Live streams are not allowed in the music player.")
-        return info
-
-    async def _identify_song(self, info: dict[str, Any]):
-        direct_title = str(info.get("track") or "").strip()
-        direct_artist = str(info.get("artist") or info.get("creator") or "").strip()
-        if direct_title and direct_artist:
-            return _clean_title(direct_artist), _clean_title(direct_title)
-
-        title = str(info.get("title") or "")[:300]
-        uploader = str(info.get("uploader") or info.get("channel") or "")[:200]
-        if self.groq_client:
-            system = (
-                "Extract the most likely music artist and song title from YouTube metadata. "
-                "Return ONLY compact JSON in the exact form "
-                '{"artist":"...","title":"..."}. Do not add markdown.'
-            )
-            prompt = f"Video title: {title}\nUploader/channel: {uploader}"
-            try:
-                response = await asyncio.to_thread(
-                    self.groq_client.chat.completions.create,
-                    model="llama-3.3-70b-versatile",
-                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                    max_tokens=100, temperature=0,
-                )
-                raw = response.choices[0].message.content.strip()
-                raw = raw.removeprefix("```json").removesuffix("```").strip()
-                parsed = json.loads(raw)
-                artist = _clean_title(str(parsed.get("artist") or ""))
-                song = _clean_title(str(parsed.get("title") or ""))
-                if artist and song:
-                    return artist, song
-            except Exception as exc:
-                print(f"MUSIC AI identify warning: {type(exc).__name__}: {exc}", flush=True)
-
-        cleaned = _clean_title(title)
-        for sep in (" - ", " – ", " — ", " | "):
-            if sep in cleaned:
-                left, right = cleaned.split(sep, 1)
-                if left.strip() and right.strip():
-                    return left.strip()[:100], right.strip()[:150]
-        return _clean_title(uploader), cleaned
-
-    async def _fetch_lyrics(self, artist: str, title: str):
-        if not artist or not title:
-            return None
-        url = f"https://api.lyrics.ovh/v1/{quote(artist, safe='')}/{quote(title, safe='')}"
-        timeout = aiohttp.ClientTimeout(total=12)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url) as response:
-                    if response.status != 200:
-                        return None
-                    data = await response.json(content_type=None)
-                    lyrics = data.get("lyrics") if isinstance(data, dict) else None
-                    if isinstance(lyrics, str) and len(lyrics.strip()) >= 20:
-                        return lyrics.strip()
-        except Exception as exc:
-            print(f"MUSIC lyrics lookup warning: {type(exc).__name__}: {exc}", flush=True)
-        return None
-
-    async def safety_scan(self, info: dict[str, Any]):
-        title = str(info.get("title") or "Unknown track")
-        uploader = str(info.get("uploader") or info.get("channel") or "Unknown artist")
-        metadata_text = f"{title} {uploader}".lower()
-        if any(term in metadata_text for term in BLOCKED_METADATA_TERMS):
-            return False, "The track metadata indicates explicit/unrestricted content.", "", ""
-
-        if not self.groq_client:
-            return False, "The AI music safety scanner is not configured, so this song cannot be verified.", "", ""
-
-        artist, song_title = await self._identify_song(info)
-        lyrics = await self._fetch_lyrics(artist, song_title)
-        if not lyrics:
-            return False, "I could not verify the song's lyrics, so strict safety mode blocked it.", artist, song_title
-
-        system = (
-            "You are a strict family-friendly music safety classifier for a Roblox/Discord community. "
-            "Reject a song if its lyrics contain meaningful explicit profanity, sexual content or references, "
-            "hate speech or slurs, graphic violence, encouragement of self-harm, or drug/alcohol glorification. "
-            "Minor non-graphic sadness or ordinary romance is allowed. "
-            "Return ONLY compact JSON with keys allowed (boolean) and reason (short string)."
-        )
-        prompt = (
-            f"Artist: {artist}\nSong: {song_title}\nYouTube title: {title}\n\n"
-            f"Lyrics to classify:\n{lyrics[:14000]}"
-        )
-        try:
-            response = await asyncio.to_thread(
-                self.groq_client.chat.completions.create,
-                model="llama-3.3-70b-versatile",
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                max_tokens=180, temperature=0,
-            )
-            raw = response.choices[0].message.content.strip()
-            raw = raw.removeprefix("```json").removesuffix("```").strip()
-            parsed = json.loads(raw)
-            allowed = parsed.get("allowed") is True
-            reason = str(parsed.get("reason") or ("Passed AI safety scan." if allowed else "Rejected by AI safety scan."))[:300]
-            return allowed, reason, artist, song_title
-        except Exception as exc:
-            print(f"MUSIC AI scan warning: {type(exc).__name__}: {exc}", flush=True)
-            return False, "The AI safety scan failed, so strict safety mode blocked the track.", artist, song_title
+        tracks = _approved_tracks()
+        return [SearchItem(t["title"], t["file"], t["duration"], t["artist"]) for t in tracks
+                if all(word in (t["title"] + " " + t["artist"] + " " + t["file"]).casefold() for word in q.split())][:SEARCH_RESULTS]
 
     async def prepare_and_enqueue(self, guild, member, item: SearchItem):
         if not self.has_accepted(member.id):
-            return False, "You must accept the music rules first with `!acceptmusicrules`."
-
+            return False, "Accept the music rules first."
+        data = next((t for t in _approved_tracks() if t["file"] == item.webpage_url), None)
+        if not data:
+            return False, "That track is not in the approved local library."
         voice, error = await self.ensure_voice(guild, member)
         if error or not voice:
-            return False, error or "Could not connect to voice."
-        if len(self.queues.setdefault(guild.id, [])) >= MAX_QUEUE_SIZE:
-            return False, "The music queue is full."
-
-        try:
-            info = await self._full_info(item.webpage_url)
-        except Exception as exc:
-            return False, str(exc)
-
-        allowed, reason, artist, song_title = await self.safety_scan(info)
-        if not allowed:
-            return False, f"🛡️ **Blocked by music safety:** {reason}"
-
-        track = Track(
-            title=str(info.get("title") or item.title)[:200],
-            webpage_url=str(info.get("webpage_url") or item.webpage_url),
-            duration=int(info.get("duration")) if info.get("duration") else item.duration,
-            uploader=str(info.get("uploader") or info.get("channel") or item.uploader)[:100],
-            requester_id=member.id,
-            requester_name=member.display_name,
-            artist=artist,
-            song_title=song_title,
-        )
-
+            return False, error or "Could not connect."
+        track = Track(data["title"], data["file"], data["duration"], data["artist"], member.id, member.display_name)
         async with self._lock(guild.id):
             queue = self.queues.setdefault(guild.id, [])
+            if len(queue) >= MAX_QUEUE_SIZE:
+                return False, "The music queue is full."
             queue.append(track)
-            position = len(queue)
             if not voice.is_playing() and not voice.is_paused() and guild.id not in self.current:
                 await self._play_next(guild.id)
-                position = 0
+                if guild.id not in self.current:
+                    return False, "The approved audio could not start. Check the hosting console."
+                return True, f"✅ Now playing: **{track.title}**."
+            return True, f"✅ Added **{track.title}** to the queue."
 
-        if position == 0:
-            return True, f"✅ **Now playing:** {track.title}\n🛡️ AI safety check passed: {reason}"
-        return True, f"✅ Added **{track.title}** to the queue at position **{position}**.\n🛡️ AI safety check passed: {reason}"
-
-    async def _resolve_audio_url(self, webpage_url: str):
-        opts = {
-            "quiet": True, "no_warnings": True, "noplaylist": True,
-            "format": "bestaudio/best", "socket_timeout": 20,
-        }
-        def _extract():
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(webpage_url, download=False)
-                if not isinstance(info, dict):
-                    raise RuntimeError("No audio information returned.")
-                return str(info["url"])
-        return await asyncio.to_thread(_extract)
+    async def _resolve_audio_url(self, filename: str):
+        data = next((t for t in _approved_tracks() if t["file"] == filename), None)
+        if not data:
+            raise ValueError("Track is no longer approved.")
+        return data["path"]
 
     async def _play_next(self, guild_id: int):
         guild = self.bot.get_guild(guild_id)
@@ -389,8 +225,8 @@ class MusicManager:
                 discord.FFmpegPCMAudio(
                     audio_url,
                     executable=self.ffmpeg_executable,
-                    before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-                    options="-vn",
+                    before_options="-protocol_whitelist file,pipe",
+                    options=f"-vn -t {min(track.duration or MAX_TRACK_SECONDS, MAX_TRACK_SECONDS)}",
                 ),
                 volume=0.45,
             )
@@ -485,8 +321,8 @@ class AcceptMusicRulesView(discord.ui.View):
 
 class SongSearchModal(discord.ui.Modal, title="Choose music"):
     query = discord.ui.TextInput(
-        label="Song name or YouTube link",
-        placeholder="Example: artist - song name",
+        label="Search approved music library",
+        placeholder="Title or artist",
         min_length=2,
         max_length=180,
     )
@@ -507,7 +343,7 @@ class SongSearchModal(discord.ui.Modal, title="Choose music"):
             await interaction.response.send_message("Join a voice channel before choosing music.")
             return
 
-        await interaction.response.send_message("🔎 Searching for clean music options…")
+        await interaction.response.send_message("🔎 Searching the approved audio library…")
         try:
             results = await self.manager.search(str(self.query))
         except Exception as exc:
@@ -515,13 +351,13 @@ class SongSearchModal(discord.ui.Modal, title="Choose music"):
             return
         if not results:
             await interaction.followup.send(
-                "No suitable results were found. Tracks over 15 minutes and live streams are excluded."
+                "No approved local tracks match. The server owner needs to add authorized audio to the library."
             )
             return
 
         embed = discord.Embed(
             title="🎵 Select a song",
-            description="Choose one result below. The selected song will be AI safety-scanned **before** it is allowed to play.",
+            description="Choose a reviewed track from the owner's approved local library.",
             color=RYANAIR_BLUE,
         )
         for index, result in enumerate(results, 1):
@@ -550,7 +386,7 @@ class SongSelect(discord.ui.Select):
             )
             for index, result in enumerate(results)
         ]
-        super().__init__(placeholder="Select a song to safety-check", min_values=1, max_values=1, options=options)
+        super().__init__(placeholder="Select an approved song", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction):
         if interaction.user.id != self.owner_id:
@@ -566,7 +402,7 @@ class SongSelect(discord.ui.Select):
             return
 
         selected = self.results[int(self.values[0])]
-        await interaction.response.send_message(f"🛡️ AI safety-scanning **{selected.title}** before playback…")
+        await interaction.response.send_message(f"Checking library approval for **{selected.title}**…")
         ok, message = await self.manager.prepare_and_enqueue(guild, member, selected)
         await interaction.followup.send(message)
         if ok:
@@ -610,6 +446,16 @@ class MusicPanelView(discord.ui.View):
             await interaction.response.send_message("Join a voice channel before choosing music.")
             return
         await interaction.response.send_modal(SongSearchModal(self.manager, self.owner_id, self.guild_id))
+
+    @discord.ui.button(label="Join Voice", style=discord.ButtonStyle.success, emoji="🔊", row=1)
+    async def join_voice(self, interaction, button):
+        guild, member = self._guild_member(interaction.user.id)
+        if not guild or not member or not self.manager.has_accepted(member.id):
+            await interaction.response.send_message("Accept the music rules and join a voice channel first.")
+            return
+        await interaction.response.defer(thinking=True)
+        voice, error = await self.manager.ensure_voice(guild, member)
+        await interaction.followup.send(error or "✅ Connected to your voice channel. Choose a track from the approved library.")
 
     @discord.ui.button(label="Pause / Resume", style=discord.ButtonStyle.secondary, emoji="⏯️", row=0)
     async def pause_resume(self, interaction, button):
@@ -709,8 +555,7 @@ def setup(bot: commands.Bot, groq_client: Any = None):
         )
         embed.add_field(
             name="🛡️ Safety",
-            value=("AI scanner: **Online**\nStrict verification: **Enabled**" if groq_client
-                   else "AI scanner: **Not configured — songs will be blocked**"),
+            value="Only locally stored, owner-approved family-friendly tracks are available.",
             inline=False,
         )
         try:
