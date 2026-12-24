@@ -28,22 +28,18 @@ def _ryanair_rules_embed():
 
 
 def _ryanair_panel_embed(message: discord.Message, manager):
-    scanner = (
-        "**Online** — strict verification enabled"
-        if manager.groq_client
-        else "**Unavailable** — unverified tracks will be blocked"
-    )
+    scanner = "Only tracks reviewed and authorized by the server owner can play."
     embed = discord.Embed(
         title="🎵 Ryanair Music Player",
         description=(
             f"Server: **{message.guild.name}**\n"
             f"Voice channel: **{message.author.voice.channel.name}**\n\n"
-            "Use the controls below to search for and control music. "
-            "The player will only accept tracks that pass the safety check."
+            "Use Join Voice to connect, then choose music from the approved local library. "
+            "The player only accepts owner-reviewed audio."
         ),
         color=RYANAIR_BLUE,
     )
-    embed.add_field(name="🛡️ AI Safety Scanner", value=scanner, inline=False)
+    embed.add_field(name="🛡️ Approved music library", value=scanner, inline=False)
     embed.add_field(
         name="Access",
         value="Your music-rules acceptance is active for this account.",
