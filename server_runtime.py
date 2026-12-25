@@ -18,7 +18,7 @@ PUBLIC_READ = {
     "ryanair-regulations", "rules", "information", "website", "verify-help",
     "ryanair-help", "travel-assistant", "announcements", "press-releases",
     "development", "careers", "off-topic-announcements",
-    "departures", "community-events", "support", "support-faq",
+    "departures", "community-events", "support", "support-faq", "reaction-roles",
 }
 BOOSTER_CHANNELS = {"boosters", "booster-chat", "booster-channel"}
 BOOSTER_NAMES = {"server booster", "server boosters", "booster", "boosters", "ryanair booster", "ryanair boosters"}
