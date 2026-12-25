@@ -36,6 +36,7 @@ RYANAIR_HELP_BANNER = BANNER_PRESETS["help"]
 ROBLOX_GROUP_URL = ""
 BLOXLINK_URL = "https://blox.link/"
 STATE_KEY = "_channel_announcements_messages_v1"
+_INFORMATION_LOCK = asyncio.Lock()
 
 
 def _channel(guild, name):
@@ -292,6 +293,73 @@ def _help_centre_embed(app, guild):
     return _brand_footer(embed)
 
 
+def _information_embed(app, guild):
+    def mention(name):
+        ch = _channel(guild, name)
+        return ch.mention if ch else f"#{name}"
+
+    embed = discord.Embed(
+        title="Server Information & Moderation",
+        description=(
+            "Welcome to Ryanair Roblox, an unofficial Roblox virtual aviation community. "
+            "Use this guide to find the right team, understand your roles and get help."
+        ),
+        color=app.RYANAIR_BLUE,
+    )
+    embed.add_field(
+        name="Roles & ranks",
+        value=(
+            f"**Passengers & community members** — join virtual flights and community activities.\n"
+            f"**Notification roles** — choose optional alerts in {mention('reaction-roles')}. These do not grant staff access.\n"
+            "**Staff & departments** — recruitment, flight operations, customer support and development have separate responsibilities.\n"
+            f"**Management, directors & executives** — oversee their respective teams. Apply through {mention('careers')}; "
+            "roles are granted by authorised staff, not by requesting a promotion in chat."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Channel access",
+        value=(
+            "Information and bulletin channels are intended for official updates. Read-only channels restrict posting "
+            "to the relevant publishing team. Staff and department areas are rank-restricted. "
+            "Booster channels require the designated booster role; contact support if access appears incorrect."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Moderation, warnings & bans",
+        value=(
+            f"Read {mention('rules')} and {mention('ryanair-regulations')} before participating. "
+            "Moderation action depends on the severity of the rule breach and may include warnings, timeouts, kicks or bans. "
+            "The published rules explain which violations may result in immediate removal. "
+            "Never evade a moderation action or harass the staff involved."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Appeals & support",
+        value=(
+            f"If you believe a moderation decision was incorrect, contact the support team privately via {mention('ryanair-help')} "
+            "or the Digital Assistant if accessible. Include the reason and relevant evidence. Staff will review the matter; "
+            "an appeal does not guarantee reversal. Never share passwords, verification codes or private information."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Useful channels",
+        value=(
+            f"{mention('verify-help')} — verification guidance\n"
+            f"{mention('departures')} — virtual flight updates\n"
+            f"{mention('website')} — Operations Hub\n"
+            f"{mention('careers')} — staff opportunities\n"
+            f"{mention('development')} — project updates"
+        ),
+        inline=False,
+    )
+    embed.set_image(url=BANNER_PRESETS["general"])
+    return _brand_footer(embed)
+
+
 def _banner_first(body, banner_url=None):
     """One visual header and one readable content embed, with controls below."""
     url = banner_url or getattr(body.image, "url", None)
@@ -308,6 +376,8 @@ def _panel_kind(channel_name, message):
     for embed in message.embeds:
         title = (embed.title or "").strip().casefold()
         body = (embed.description or "").casefold()
+        if channel_name == "information" and title == "server information & moderation":
+            return "information"
         if channel_name == "rules" and title == "server rules":
             return "rules"
         if channel_name == "verify-help" and title == "struggling to access our server?":
@@ -335,7 +405,7 @@ async def _owned_panel_history(app, channel, kind):
 
 
 async def _upsert_owned_panel(app, channel, index, embeds, view=None):
-    kind = {"rules": "rules", "verify-help": "verify", "travel-assistant": "travel",
+    kind = {"information": "information", "rules": "rules", "verify-help": "verify", "travel-assistant": "travel",
             "ryanair-help": ("help-intro", "help-centre")[index] if channel.name == "ryanair-help" else None}[channel.name]
     previous = list(_state(app, channel.guild).get(channel.name, []))
     candidates = await _owned_panel_history(app, channel, kind)
@@ -391,6 +461,18 @@ async def _dedup_website(app, guild):
         print("PERMANENT PANEL website: cleanup unavailable; check permissions", flush=True)
 
 
+async def _publish_information(app, guild):
+    channel = _channel(guild, "information")
+    if not channel:
+        return False, "#information was not found"
+    async with _INFORMATION_LOCK:
+        message = await _upsert_owned_panel(
+            app, channel, 0, _banner_first(_information_embed(app, guild), BANNER_PRESETS["general"])
+        )
+        await _record(app, channel, [message])
+    return True, channel.mention
+
+
 async def _publish_rules(app, guild):
     channel = _channel(guild, "rules")
     if not channel:
@@ -434,11 +516,14 @@ async def _publish_help(app, guild):
     return True, channel.mention
 
 
-async def publish_all(app, guild, *, channels=None):
+async def publish_all(app, guild, *, channels=None, include_information=False):
     token = _CHANNEL_OVERRIDE.set(channels)
     try:
         results = []
-        for publisher in (_publish_rules, _publish_verify_help, _publish_travel, _publish_help):
+        publishers = (_publish_rules, _publish_verify_help, _publish_travel, _publish_help)
+        if include_information:
+            publishers += (_publish_information,)
+        for publisher in publishers:
             try:
                 ok, detail = await publisher(app, guild)
                 results.append((ok, detail))
@@ -490,10 +575,11 @@ def setup(app):
 
     @channel_group.command(
         name="annoucments",
-        description="Refresh Rules, Verify Help, Travel Assistant and Ryanair Help posts",
+        description="Refresh Rules, Information, Verify Help, Travel Assistant and Ryanair Help",
     )
     async def annoucments(interaction: discord.Interaction):
-        if not app.is_server_owner(interaction.user):
+        if (not interaction.guild or interaction.guild.id != app.GUILD_ID
+                or interaction.user.id != interaction.guild.owner_id or not app.is_server_owner(interaction.user)):
             await interaction.response.send_message(
                 "Only the server owner can refresh the permanent channel announcements.",
                 ephemeral=True,
@@ -505,7 +591,7 @@ def setup(app):
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-        results = await publish_all(app, guild)
+        results = await publish_all(app, guild, include_information=True)
         await _dedup_website(app, guild)
         lines = [
             f"{'✅' if ok else '❌'} {detail}"
@@ -516,6 +602,26 @@ def setup(app):
             ephemeral=True,
         )
 
+
+    @channel_group.command(
+        name="information",
+        description="Publish or refresh the permanent server information panel (Owner only)",
+    )
+    async def information(interaction: discord.Interaction):
+        guild = interaction.guild
+        if (not guild or guild.id != app.GUILD_ID or interaction.user.id != guild.owner_id
+                or not app.is_server_owner(interaction.user)):
+            await interaction.response.send_message("Only the server owner can publish information.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            ok, detail = await _publish_information(app, guild)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            ok, detail = False, f"Check the bot's channel permissions ({type(exc).__name__})."
+        await interaction.followup.send(
+            f"{'✅ Information panel refreshed:' if ok else '❌ Information panel not refreshed:'} {detail}",
+            ephemeral=True,
+        )
 
     @channel_group.command(
         name="announce",
@@ -611,7 +717,9 @@ def setup(app):
             if state.get("_panel_dedup_v3"):
                 return
             try:
-                results = await publish_all(app, guild)
+                # Existing startup refresh retains its original scope. New information
+                # content is published by an explicit owner refresh or owner setup.
+                results = await publish_all(app, guild, include_information=False)
                 await _dedup_website(app, guild)
                 ok = sum(1 for success, _ in results if success)
                 print(f"BRANDED PANEL REFRESH {ok}/{len(results)} updated", flush=True)
@@ -626,6 +734,6 @@ def setup(app):
     app.bot.add_view(RyanairHelpRequestView(app))
 
     print(
-        "Channel announcements loaded: /channel annoucments publishes rules + verify help + travel assistant + Ryanair help.",
+        "Channel announcements loaded: /channel annoucments publishes rules + information + verify help + travel assistant + Ryanair help.",
         flush=True,
     )
