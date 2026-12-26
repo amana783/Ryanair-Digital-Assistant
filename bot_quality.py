@@ -25,26 +25,114 @@ def _latency(app):
     return f"{round(value * 1000)} ms" if math.isfinite(value) and value >= 0 else "Unavailable"
 
 
+# Display-only titles (not permission grants). Keep titles even when role_sync
+# replaces the legacy permission-name lists later in launcher startup.
+_UMBRELLA_ROLES = {
+    "executive access", "executive board", "executive team", "executive management team",
+    "executive leadership", "senior management", "ryanair senior management",
+    "senior management team", "senior manager", "ryanair executive team",
+    "staff", "ryanair staff", "staff team", "ryanair staff team",
+    "ryanair roblox staff team", "management", "director", "directors",
+}
+_HIGH_UMBRELLAS = _UMBRELLA_ROLES - {
+    "staff", "ryanair staff", "staff team", "ryanair staff team", "ryanair roblox staff team",
+    "management", "director", "directors",
+}
+_EXTRA_DISPLAY_LEVELS = {
+    "chairman": 5, "chairman & group ceo": 5, "group chief executive officer": 5,
+    "chairman and group ceo": 5, "vice chairman": 5, "vice-chairman": 5,
+    "chief executive officer": 4, "group chief operating officer": 4,
+    "chief operating officer": 4, "group chief financial officer": 4,
+    "chief financial officer": 4, "group chief people officer": 4,
+    "group chief safety & compliance officer": 4, "chief marketing officer": 4,
+    "chief people officer": 4, "head of ryanair roblox": 4,
+    "head of ryanair": 4, "head of ryanair uk": 4,
+}
+
+
+def _title_levels(app):
+    result = dict(_EXTRA_DISPLAY_LEVELS)
+    for levels in (getattr(app, "_quality_original_titles", {}), app.ROLE_LEVEL_NAMES):
+        for level, names in levels.items():
+            for name in names:
+                key = name.casefold().strip()
+                result[key] = max(level, result.get(key, 0))
+    return result
+
+
 def _staff_title(app, member):
-    """Prefer a real assigned job title over umbrella/access roles."""
-    generic = {"executive access", "executive board", "executive team",
-               "executive management team", "senior management", "ryanair senior management",
-               "staff", "ryanair staff", "management", "director", "directors"}
-    role_levels = {name.casefold(): level for level, names in app.ROLE_LEVEL_NAMES.items()
-                   for name in names}
-    roles = [role for role in member.roles if role.name.casefold() in role_levels]
-    exact = [role for role in roles if role.name.casefold() not in generic]
+    """Prefer the member's actual named job title, never use it as a permission check."""
+    if member is None:
+        return "Unavailable member"
+    levels = _title_levels(app)
+    roles = [r for r in member.roles if r.name.casefold().strip() in levels]
+    exact = [r for r in roles if r.name.casefold().strip() not in _UMBRELLA_ROLES]
     if exact:
-        return max(exact, key=lambda r: (
-            r.name.casefold() == "chairman & group ceo",
-            r.name.casefold() == "vice chairman",
-            role_levels[r.name.casefold()], r.position
-        )).name
+        def ranking(r):
+            key = r.name.casefold().strip()
+            special = 2 if key in {"chairman", "chairman & group ceo", "chairman and group ceo", "group chief executive officer"} else 1 if key in {"vice chairman", "vice-chairman"} else 0
+            return special, levels[key], r.position
+        return max(exact, key=ranking).name
     if roles:
-        return max(roles, key=lambda r: (role_levels[r.name.casefold()], r.position)).name
+        return max(roles, key=lambda r: (levels[r.name.casefold().strip()], r.position)).name
     return {5: "Owner / Executive Access", 4: "Executive or Director",
             3: "Management / Support", 2: "Operational Staff",
             1: "Recruitment Talent Pool"}.get(_user_level(app, member), "Community Member")
+
+
+def _uk_today(app):
+    """bot.to_uk_time() formats a clock string; use the actual timezone here."""
+    current = app.now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.timezone.utc)
+    return current.astimezone(app.UK_TZ).date()
+
+
+def _role_display_plan(app, guild):
+    levels = _title_levels(app)
+    me = guild.me
+    if not me or not me.guild_permissions.manage_roles:
+        return [], [], "Bot needs Manage Roles."
+    named = [r for r in guild.roles if levels.get(r.name.casefold().strip(), 0) >= 3
+             and r.name.casefold().strip() not in _UMBRELLA_ROLES and not r.is_default()]
+    if not named:
+        return [], [], "No known senior job-title roles exist."
+    # Never reposition roles or edit roles beyond the bot's existing authority.
+    editable = lambda r: not r.managed and r < me.top_role
+    changes = [(r, True) for r in named if not r.hoist and editable(r)]
+    blocked = [r.name for r in named if not r.hoist and not editable(r)]
+    # An umbrella can hide named titles even while they are hoisted. If some
+    # exact titles cannot be hoisted, keep umbrellas intact until the owner fixes
+    # the bot hierarchy.
+    if not blocked:
+        broad = [r for r in guild.roles if r.name.casefold().strip() in _HIGH_UMBRELLAS and r.hoist]
+        changes.extend((r, False) for r in broad if editable(r))
+        blocked.extend(r.name for r in broad if not editable(r))
+    return changes, blocked, ""
+
+
+async def _fix_role_display(app, guild):
+    if not guild or guild.id != app.GUILD_ID:
+        return "Configured guild is unavailable."
+    changes, blocked, notice = _role_display_plan(app, guild)
+    if notice:
+        return notice
+    changed, failed = [], []
+    for role, value in changes:
+        if not value and failed:
+            break
+        try:
+            await role.edit(hoist=value, reason="Ryanair staff title display: member list grouping only")
+            changed.append(role.name)
+        except (discord.Forbidden, discord.HTTPException):
+            failed.append(role.name)
+    # No role positions, permission bits, assignments or names are edited.
+    result = f"Updated {len(changed)} display setting(s); role permissions and positions unchanged."
+    if blocked:
+        result += "\nNot editable: " + ", ".join(blocked[:10])
+    if failed:
+        result += "\nCould not update: " + ", ".join(failed[:10])
+    return result
 
 
 def _loa_db():
@@ -137,8 +225,15 @@ def _setup_ops(app, guild_obj):
                                    timestamp=app.now()), app)
 
     async def send(interaction, message=None, embed=None):
-        await interaction.response.send_message(content=message, embed=embed, ephemeral=True,
-                                                allowed_mentions=discord.AllowedMentions.none())
+        kwargs = {"ephemeral": True, "allowed_mentions": discord.AllowedMentions.none()}
+        if message is not None:
+            kwargs["content"] = message
+        if embed is not None:
+            kwargs["embed"] = embed
+        if interaction.response.is_done():
+            await interaction.followup.send(**kwargs)
+        else:
+            await interaction.response.send_message(**kwargs)
 
     async def guard(interaction, level=1):
         if (interaction.guild and interaction.guild.id == app.GUILD_ID
@@ -149,12 +244,26 @@ def _setup_ops(app, guild_obj):
         return False
 
     async def safe_db(interaction, fn, *args, **kwargs):
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            return True, fn(*args, **kwargs)
-        except (sqlite3.Error, OSError):
-            print("OPS: Leave database unavailable.", flush=True)
+            return True, await asyncio.to_thread(fn, *args, **kwargs)
+        except (sqlite3.Error, OSError) as exc:
+            print(f"OPS: Leave database unavailable ({type(exc).__name__}): {exc}", flush=True)
             await send(interaction, "Leave storage is temporarily unavailable. Please try again later.")
             return False, None
+
+    @group.command(name="role-display", description="Repair member-list display for senior job-title roles (owner only)")
+    async def role_display(interaction: discord.Interaction):
+        if not await guard(interaction, 5):
+            return
+        if not app.is_server_owner(interaction.user):
+            await send(interaction, "Server owner only.")
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with app._quality_role_display_lock:
+            result = await _fix_role_display(app, interaction.guild)
+        await send(interaction, embed=card("Server • Role Display", result))
 
     @group.command(name="health", description="View live bot and staff operations health")
     async def health(interaction: discord.Interaction):
@@ -215,7 +324,7 @@ def _setup_ops(app, guild_obj):
         if not await guard(interaction, 2):
             return
         try:
-            today = app.to_uk_time(app.now()).date()
+            today = _uk_today(app)
             start, end = _loa_dates(start, end, today)
         except ValueError:
             await send(interaction, "Enter valid YYYY-MM-DD dates. The start must be today or later and the end must not precede it.")
@@ -269,7 +378,7 @@ def _setup_ops(app, guild_obj):
     async def loa_active(interaction: discord.Interaction, page: app_commands.Range[int, 1, 100] = 1):
         if not await guard(interaction, 4):
             return
-        today = app.to_uk_time(app.now()).date().isoformat()
+        today = _uk_today(app).isoformat()
         ok, rows = await safe_db(interaction, _loa_list, interaction.guild_id,
                                  active_date=today, offset=(page-1)*10)
         if not ok:
@@ -297,7 +406,7 @@ def _setup_ops(app, guild_obj):
         if row["user_id"] == interaction.user.id:
             await send(interaction, "You cannot review your own request.")
             return
-        if decision == "approved" and row["end_date"] < app.to_uk_time(app.now()).date().isoformat():
+        if decision == "approved" and row["end_date"] < _uk_today(app).isoformat():
             await send(interaction, "This leave period has ended; decline it or ask the member to submit a new request.")
             return
         member = interaction.guild.get_member(row["user_id"])
@@ -461,6 +570,8 @@ def setup(app):
     if getattr(app, "_bot_quality_loaded", False):
         return
     app._bot_quality_loaded = True
+    app._quality_original_titles = {level: set(names) for level, names in app.ROLE_LEVEL_NAMES.items()}
+    app._quality_role_display_lock = asyncio.Lock()
 
     guild_obj = discord.Object(id=app.GUILD_ID)
 
@@ -664,6 +775,8 @@ def setup(app):
                 fields.append(("Staff operations", _command_line("ops briefing", "ops queue", "ops loa-request")))
             if level >= 4:
                 fields.append(("Executive tools", _command_line("ops loa-inbox", "ops loa-review", "ops loa-active", "ops channelcheck")))
+            if app.is_server_owner(interaction.user):
+                fields.append(("Owner role-display repair", _command_line("ops role-display")))
             add_embed("Staff Operations & Leave", "Private staff tools and leave workflows.", fields)
 
         if category in ("general", "all"):
@@ -694,6 +807,18 @@ def setup(app):
     _setup_ops(app, guild_obj)
 
     async def on_ready_quality():
+        # Apply the requested cosmetic grouping once on startup, after the role
+        # model and guild cache are ready. Owner can retry with /ops role-display.
+        if not getattr(app, "_quality_role_display_started", False):
+            app._quality_role_display_started = True
+            async def role_display_startup():
+                async with app._quality_role_display_lock:
+                    try:
+                        result = await _fix_role_display(app, app.bot.get_guild(app.GUILD_ID))
+                        print("OPS ROLE DISPLAY: " + result, flush=True)
+                    except Exception as exc:
+                        print(f"OPS ROLE DISPLAY ERROR: {type(exc).__name__}: {exc}", flush=True)
+            asyncio.create_task(role_display_startup())
         task = getattr(app, "_quality_presence_task", None)
         if task is None or task.done():
             app._quality_presence_task = asyncio.create_task(_presence_loop(app))
@@ -708,4 +833,5 @@ def setup(app):
         "Bot quality layer loaded: polished /update + /commands, rotating presence and startup health checks.",
         flush=True,
     )
+
 
